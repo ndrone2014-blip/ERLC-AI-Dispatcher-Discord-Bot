@@ -117,6 +117,10 @@ class ModerationService:
             desc = f"You were **{verb}** in **{server}**.\n**Reason:** {reason}"
             if s.get("appeal_info") and action in {"ban", "kick"}:
                 desc += f"\n\n{s['appeal_info']}"
+            if action == "ban" and getattr(self.p, "appeals", None) is not None and (await self.p.appeals.settings(guild_id))["enabled"]:
+                link = self.p.appeals.link(guild_id, getattr(self.p, "public_url", "") or "")
+                if link:
+                    desc += f"\n\n**Appeal this ban:** {link}"
             err = await self.p.actions.dm(target_id, embed={"title": f"{ACTION_ICON[action]} Moderation notice", "description": desc,
                                                             "color": ACTION_COLOUR[action], "footer": {"text": "Hive Dispatch | ERLC"}})
             dm_note = "DM not delivered" if err else "DM delivered"

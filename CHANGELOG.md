@@ -1,5 +1,60 @@
 # Changelog
 
+## 🐝 Hive Dispatch | ERLC — Public Release · v6.0.0 (2026-11-28)
+
+The full public release. **Everything from v5 keeps working**: settings, data and commands are preserved. New tables are
+added automatically on first start (migration `007_v6_release.sql` only adds tables and columns). Still **100% free**.
+
+> After updating: `pip install -r requirements.txt` (security updates for aiohttp and cryptography), `git pull`, restart the bot.
+> **Action needed only if** you set `ERLC_SERVER_KEY` in `.env`: add `ERLC_SERVER_KEY_GUILD_ID=<your server id>` (security fix),
+> or save the key on the dashboard (Settings → Integrations & ER:LC API).
+
+### 🔐 Dashboard access control
+- Custom permission groups with granular permissions, linked to Discord roles (live: lose the role, lose the access),
+  templates (Moderator Panel only, Trial Moderator, Moderator, Administrator, Management), people added directly.
+- Dashboard owners: the Discord server owner plus co-owners they choose. Owner-only security settings.
+- Staff join codes: per group, expiring, single- or multi-use, revocable, shown once, redeemed at `/#/join` or `/join-staff`.
+- Nobody can grant a permission they don't have; join codes never hand out permission management or the ER:LC key.
+
+### 🛡️ Moderator Panel (new)
+- A separate staff surface: overview, moderate (Discord + in-game, with presets), player & member lookup, Discord cases,
+  in-game records, active punishments, moderation log, member reports, ban appeals, live server + console, staff activity, my shift.
+- Staff can have the Moderator Panel without the dashboard; the server refuses every dashboard route for them.
+
+### 🎮 ER:LC
+- Server console fixed and rebuilt: separate rate-limit buckets, commands wait for ER:LC's 5-second window, history (↑/↓),
+  output log, loading and cooldown indicators, clear output, and the real reason when a command is refused.
+- “ER:LC API Error” spam fixed: an empty server is no longer an error, short blips aren't reported, every problem says
+  whether ER:LC, the connection or Hive Dispatch caused it, and repeats are de-duplicated.
+- New ER:LC API card: masked key, source, test, replace, remove, clear fix instructions.
+- ER:LC automations: auto shifts, in-game mod-call alerts, kill-log and mod-call log categories.
+
+### 🧭 Discord management
+- Discord settings page: bot permission check, automatic roles (toggle, deleted-role and role-position handling),
+  welcome & goodbye, rules channel (`{rules}`), staff roles, moderation notifications, command permission overview.
+- One-click logging: up to five private channels (general, moderation, member, application, system), existing ones reused.
+- Voice page: join/move, leave, mute, deafen, listening, status. The /voice commands still work.
+
+### 📝 Community
+- Applications answered in DMs, one question at a time (back / skip / cancel / submit, progress saved, 24 h expiry), or
+  the form, or the applicant's choice. Up to 30 questions. Optional duplicate blocking.
+- Ban appeals on the website for banned members; reviewed in the Moderator Panel; approving unbans.
+- Punishment presets, weekly report, setup health check, "What's new" page.
+
+### 🤖 Bot
+- New `/help`: built from the live command list, 11 categories, permissions, options, examples, limitations, pages.
+- Mentioning the bot shows a short getting-started card (invite, dashboard, /help) — at most once a minute per channel.
+- Update announcements to server owners: drafted automatically, **sent only after a developer approves** with
+  `/hive-updates send` + confirmation; one DM per owner, opt-out on the dashboard, full history.
+- `/join-staff`, `/mod-panel`.
+
+### 🎨 Dashboard look
+- Same layout and identity, with more purposeful colour: a hue per navigation section, accent strips on key cards,
+  livelier buttons, stat tiles and notifications, and honey-amber for the Moderator Panel.
+
+### 🛠️ Security
+- See **docs/V6_RELEASE.md** for the full audit, feature comparison, test report and remaining risks.
+
 ## 🐝 Hive Dispatch | ERLC — Rename · v5.0.1 (2026-11-27)
 
 Pulse Dispatch | ERLC is now **Hive Dispatch | ERLC**. Same bot, same logo, same data and settings.

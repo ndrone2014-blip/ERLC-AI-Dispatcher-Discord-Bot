@@ -3,6 +3,11 @@
 An intelligent, realistic dispatch operation and **ER:LC community management platform** for **Emergency Response:
 Liberty County** roleplay communities: a Discord bot **plus a web dashboard it serves itself**.
 
+> **New in v6.0 — Public Release:** dashboard access control with custom permission groups and staff join codes, a separate
+> **Moderator Panel**, a fixed and explained ER:LC server console, Discord management (auto roles, welcome, one-click
+> logging channels), voice controls, DM applications, ban appeals and a setup health check. 100% free.
+> Details: [CHANGELOG.md](CHANGELOG.md) · audit & limitations: [docs/V6_RELEASE.md](docs/V6_RELEASE.md)
+
 > 🚀 **Platform Overhaul (v5.0.0)** — a completely redesigned dark dashboard that never reloads, ER:LC live server
 > management, an in-game + Discord moderation center with player profiles, a BOLO board, staff overview with LOA, an
 > activity feed and a command palette. Still 100% free. See **[CHANGELOG.md](CHANGELOG.md)** and

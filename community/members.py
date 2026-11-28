@@ -14,7 +14,9 @@ if TYPE_CHECKING:
 
 WELCOME_DEFAULTS = {"enabled": False, "channel_id": None, "template_id": None, "message": "Welcome to {server}, {user}!",
                     "dm": False, "auto_role_ids": [], "leave_enabled": False, "leave_channel_id": None,
-                    "leave_message": "**{user_name}** has left the server."}
+                    "leave_message": "**{user_name}** has left the server.",
+                    # v6.0
+                    "auto_role_enabled": True, "rules_channel_id": None}
 
 FILTERS = {"all", "verified", "unverified", "staff", "regular", "moderated", "department", "left"}
 
@@ -78,6 +80,7 @@ class MemberService:
         uid = int(m["id"])
         if s["enabled"] and not m.get("bot"):
             vals = await self.p.embeds.values(guild_id, uid)
+            vals["rules"] = f"<#{s['rules_channel_id']}>" if s.get("rules_channel_id") else "the rules channel"
             embed = None
             if s.get("template_id"):
                 t = await self.p.embeds.get(guild_id, s["template_id"])
@@ -94,10 +97,17 @@ class MemberService:
                 _, err = await self.p.actions.send(guild_id, int(s["channel_id"]), content=text, embed=embed)
                 if err:
                     problems.append(f"Welcome message: {err}")
-        for rid in s.get("auto_role_ids") or []:
-            err = await self.p.actions.add_role(guild_id, uid, int(rid), "Hive Dispatch auto-role")
-            if err:
-                problems.append(f"Auto-role {rid}: {err}")
+        if s.get("auto_role_enabled", True):
+            for rid in s.get("auto_role_ids") or []:
+                err = await self.p.actions.add_role(guild_id, uid, int(rid), "Hive Dispatch auto-role")
+                if err:
+                    problems.append(f"Auto-role {rid}: {err}")
+                    if "no longer exists" in err:
+                        # A deleted role: tell admins once a day instead of failing silently on every join.
+                        await self.p.notifications.create(guild_id, "config", "An automatic role was deleted",
+                                                          body=f"Role {rid} no longer exists, so new members don't get it. Pick a new one.",
+                                                          severity="warning", link="#/discord", permission="discord.manage",
+                                                          dedupe_key=f"autorole-missing:{rid}", window_seconds=86400)
         await self.p.log(guild_id, "members", "Member Joined",
                          fields=[("Member", f"<@{uid}> ({clean_text(m.get('name'), 60)})", True), ("ID", str(uid), True)]
                          + ([("Problems", "\n".join(problems)[:500], False)] if problems else []))

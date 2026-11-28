@@ -210,6 +210,31 @@ def application_embed(app: dict, look: E.Look) -> discord.Embed:
     return e
 
 
+async def start_dm_application(interaction: discord.Interaction, form: dict) -> None:
+    """v6.0: answer the application in DMs, one question at a time."""
+    try:
+        res = await bot_of(interaction).community.dm_applications.start(interaction.guild_id, form["id"], interaction.user.id,
+                                                                         role_ids(interaction))
+    except ServiceError as e:
+        return await reply(interaction, f"⚠️ {e}", error=True)
+    await reply(interaction, f"📬 Check your DMs — I sent you question 1 of {res['questions']} for **{E.safe(form['name'], 60)}**.")
+
+
+class AnswerModeView(discord.ui.View):
+    def __init__(self, form: dict, look: E.Look):
+        super().__init__(timeout=300)
+        self.form, self.look = form, look
+
+    @discord.ui.button(label="Answer here", emoji="✍️", style=discord.ButtonStyle.primary)
+    async def here(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = WizardView(Wizard(self.form, interaction.user.id), self.look)
+        await view.render(interaction, edit=True)
+
+    @discord.ui.button(label="Answer in DMs", emoji="📬", style=discord.ButtonStyle.secondary)
+    async def dms(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await start_dm_application(interaction, self.form)
+
+
 class CommunityApplicationsCog(commands.Cog):
     def __init__(self, bot: "DispatchBot"):
         self.bot = bot
@@ -235,6 +260,15 @@ class CommunityApplicationsCog(commands.Cog):
         problem = await apps.can_submit(interaction.guild_id, f, interaction.user.id, role_ids(interaction))
         if problem:
             return await reply(interaction, f"⚠️ {problem}", error=True)
+        mode = f.get("answer_mode") or "form"
+        if mode == "dm":
+            return await start_dm_application(interaction, f)
+        if mode == "both":
+            return await reply(interaction, embed=E.base(f"📝 {f['name']}", look=look, colour=E.INFO,
+                                                         description="How would you like to answer?\n\n**Here** — a step-by-step form in this "
+                                                                     "channel (only you can see it).\n**In DMs** — I'll message you one question "
+                                                                     "at a time; you reply in our DM."),
+                               view=AnswerModeView(f, look))
         view = WizardView(Wizard(f, interaction.user.id), look)
         await view.render(interaction, edit=False)
 

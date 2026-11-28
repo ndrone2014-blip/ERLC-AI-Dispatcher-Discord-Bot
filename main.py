@@ -21,6 +21,10 @@ def preflight() -> list[str]:
     if not settings.gemini_api_key and not any(v.get("api_key") for v in settings.provider_keys.values()):
         log.warning("No AI key in .env. Dispatch works with local recognition; server admins can add free keys "
                     "with /ai-provider key (OpenRouter, Groq, Gemini, Cerebras...).")
+    if settings.erlc_server_key and not settings.erlc_server_key_guild_id:
+        log.warning("ERLC_SERVER_KEY is set in .env but no ERLC_SERVER_KEY_GUILD_ID / DEV_GUILD_ID says which Discord server it "
+                    "belongs to, so it is NOT used (v6.0 security fix). Add ERLC_SERVER_KEY_GUILD_ID=<your server id> or save the "
+                    "key on the dashboard: Settings → Integrations → ER:LC API.")
     ff = shutil.which(settings.ffmpeg_path) or (settings.ffmpeg_path if __import__("os").path.exists(settings.ffmpeg_path) else None)
     if not ff:
         log.warning("FFmpeg not found (%s): voice playback will not work until FFMPEG_PATH is set.", settings.ffmpeg_path)

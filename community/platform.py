@@ -37,6 +37,7 @@ class CommunityPlatform:
         self.secrets = secrets    # SecretStore (encrypted per-server keys, e.g. Bloxlink / RoVer API keys)
         self.dispatch = dispatch  # DispatchCore (optional; used by the assistant and analytics)
         self._log_writer: Optional[LogWriter] = None
+        self.public_url = ""      # v6.0: the dashboard's public https address (ban appeal links)
 
         from .analytics import AnalyticsService
         from .applications import ApplicationService
@@ -66,6 +67,19 @@ class CommunityPlatform:
         # v5.0 Platform Overhaul
         from .erlc_moderation import ErlcModerationService
         self.erlc_moderation = ErlcModerationService(self)
+        # v6.0 Public Release
+        from security.access import AccessService
+        from .appeals import AppealService
+        from .dm_applications import DMApplicationService
+        from .erlc_events import ErlcEvents
+        from .updates import UpdateService
+        from .weekly_report import WeeklyReport
+        self.access = AccessService(db, permissions, audit, log=self.log)
+        self.appeals = AppealService(self)
+        self.dm_applications = DMApplicationService(self)
+        self.erlc_events = ErlcEvents(self)
+        self.updates = UpdateService(self)
+        self.weekly = WeeklyReport(self)
         bus.subscribe("bolo.changed", self._on_bolo)
 
     async def _on_bolo(self, e) -> None:

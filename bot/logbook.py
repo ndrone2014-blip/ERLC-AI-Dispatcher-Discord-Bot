@@ -298,21 +298,30 @@ class Logbook:
                                  ("Detail", E.safe(e.data.get("message"), 300), False)])
 
     async def _on_erlc(self, e: ev.Event) -> None:
-        """Log only *changes* of the ER:LC connection (not every poll)."""
+        """Log only real *changes* of the ER:LC connection (v6.0: not every blip, not an empty server)."""
         status = e.data.get("status")
-        if not status or e.data.get("poll") and self._erlc_state.get(e.guild_id) == status:
+        if not status or e.data.get("poll") or status in {"retrying", "server_empty", "starting"}:
             return
         previous = self._erlc_state.get(e.guild_id)
         self._erlc_state[e.guild_id] = status
         if previous == status or (previous is None and status in {"connected", "not_configured", "disabled"}):
             return  # first status after a restart is not news unless it is a problem
-        title = {"connected": "ER:LC API Connected", "error": "ER:LC API Error", "rate_limited": "ER:LC API Rate Limited",
-                 "not_configured": "ER:LC API Not Configured", "disabled": "ER:LC Monitoring Disabled"}.get(status, f"ER:LC: {status}")
+        if status == "connected" and previous not in {"error", "rate_limited"}:
+            return
+        source = e.data.get("source") or ""
+        title = {"connected": "ER:LC API Connected", "rate_limited": "ER:LC API Rate Limited",
+                 "not_configured": "ER:LC API Not Configured", "disabled": "ER:LC Monitoring Disabled"}.get(status)
+        if status == "error":
+            title = {"erlc": "ER:LC API Refused Requests", "network": "ER:LC API Unreachable",
+                     "hive": "Hive Dispatch ER:LC Sync Error"}.get(source, "ER:LC API Error")
+        title = title or f"ER:LC: {status}"
         colour = E.OK if status == "connected" else (E.DANGER if status == "error" else E.WARN)
         desc = E.safe(redact(e.data.get("detail") or ""), 500) or None
         if status == "connected" and previous in {"error", "rate_limited"}:
             desc = "Connection restored. In-game 911 calls are being received again."
-        await self.write(e.guild_id, "erlc", title, description=desc, colour=colour)
+        fields = [("Source", {"erlc": "ER:LC (not Hive Dispatch)", "network": "Network / ER:LC reachability",
+                              "hive": "Hive Dispatch"}[source], True)] if status == "error" and source in {"erlc", "network", "hive"} else None
+        await self.write(e.guild_id, "erlc", title, description=desc, colour=colour, fields=fields)
 
     async def _on_audit(self, guild_id: int, actor_id: Optional[int], action: str, target: Optional[str], detail) -> None:
         if action.startswith(_NON_ADMIN_PREFIXES):

@@ -60,7 +60,9 @@ COGS = ["bot.commands.setup", "bot.commands.dispatch", "bot.commands.units", "bo
         "bot.commands.community_members", "bot.commands.community_moderation", "bot.commands.community_staff",
         "bot.commands.community_applications", "bot.commands.community_assistant",
         # v5.0 Platform Overhaul
-        "bot.commands.community_erlc"]
+        "bot.commands.community_erlc",
+        # v6.0 Public Release
+        "bot.commands.hive_release"]
 
 
 class DispatchBot(commands.Bot):
@@ -79,6 +81,7 @@ class DispatchBot(commands.Bot):
         self.audit = AuditLog(self.db)
         self.permissions = PermissionManager(self.db)
         self.ratelimiter = RateLimiter(max_calls=8, per_seconds=10)
+        self.mention_limiter = RateLimiter(max_calls=1, per_seconds=60)  # v6.0: mention card at most once a minute per channel
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.secrets: SecretStore = None  # type: ignore[assignment]
         self.ai: AIManager = None  # type: ignore[assignment]
@@ -162,16 +165,18 @@ class DispatchBot(commands.Bot):
                                            roblox=self.roblox, ai=self.ai, dispatch=self.core, secrets=self.secrets,
                                            env_keys={"rover": self.settings.rover_api_key, "bloxlink": self.settings.bloxlink_api_key})
         self.community.set_log_writer(self.logbook.write)
+        self.community.public_url = s.dashboard_public_url
         self._wire_notifications()
         self.sync = SyncManager(self.db, self.bus, self.secrets, self.session, lambda: self.core.intake,
                                 base_url=s.erlc_base_url, env_server_key=s.erlc_server_key, env_global_key=s.erlc_global_key,
-                                env_guild_id=s.dev_guild_id, poll_seconds=s.erlc_poll_seconds)
+                                env_guild_id=s.erlc_server_key_guild_id, poll_seconds=s.erlc_poll_seconds)
         # v5.0: live player list, joins/leaves, in-game staff and in-game moderation share the same poll.
         from erlc.live import ErlcLive
 
         async def _live_extras_on(gid: int) -> bool:
             return bool(await self.db.get_config(gid, "erlc_live_extras", True))
         self.erlc_live = ErlcLive(self.db, self.bus, notify=self.community.notifications.create, enabled_check=_live_extras_on)
+        self.erlc_live.section_hooks.append(self.community.erlc_events.on_sections)  # v6.0 mod-call alerts, kill-log forwarding
         self.sync.live = self.erlc_live
         self.community.erlc_moderation.erlc = self._ErlcBridge(self)
         self.player = AnnouncementPlayer(self.voice, self.tts, self.core.announcements, self.bus)
@@ -248,8 +253,44 @@ class DispatchBot(commands.Bot):
         await self._update_presence()
         for guild in self.guilds:
             await self._init_guild(guild)
+        if not getattr(self, "_release_checked", False):
+            self._release_checked = True
+            asyncio.create_task(self._release_draft())
+
+    async def _release_draft(self) -> None:
+        """v6.0: a new version gets a DRAFT update announcement. Nothing goes to server owners until a developer
+        approves it with /hive-updates send; the developers are only told privately that a draft is waiting."""
+        try:
+            draft = await self.community.updates.ensure_draft()
+            if draft is None:
+                return
+            from bot.commands.hive_release import bot_owner_ids
+            for uid in await bot_owner_ids(self):
+                await self.community.actions.dm(uid, content=(
+                    f"🐝 Hive Dispatch **v{VERSION}** is running. An update announcement **draft** is ready and has NOT been sent.\n"
+                    "Review it with `/hive-updates preview`, change it with `/hive-updates edit`, and send it with `/hive-updates send` "
+                    "(asks for confirmation) — or `/hive-updates cancel` to never send it."))
+        except Exception:
+            log.exception("Could not prepare the update announcement draft")
 
     async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+        # v6.0: applications answered in DMs (one question at a time)
+        if message.guild is None:
+            if self.ratelimiter.check("dm-app", message.author.id) is not None:
+                return
+            try:
+                await self.community.dm_applications.handle(message.author.id, message.content or "")
+            except Exception:
+                log.exception("DM application handling failed")
+            return
+        # v6.0: a helpful card when someone just mentions the bot (at most once a minute per channel)
+        from bot.mention import is_plain_mention, mention_reply
+        if is_plain_mention(self, message):
+            if self.mention_limiter.check("channel", message.channel.id) is None:
+                await mention_reply(self, message)
+            return
         await text_dispatch.on_message(self, message)
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
@@ -327,10 +368,21 @@ class DispatchBot(commands.Bot):
                                    window_seconds=3600)
 
         async def erlc_status(e: ev.Event) -> None:
-            if e.data.get("status") == "error":
-                await notes.create(e.guild_id, "integration", "ER:LC API error", body=str(e.data.get("detail") or "")[:300],
-                                   severity="warning", link="#/settings/integrations", permission="admin.erlc",
-                                   dedupe_key="erlc:error", window_seconds=3600)
+            # v6.0: only persistent problems reach the bell (the sync loop waits out short blips), each titled by who
+            # caused it, and one notification per kind of problem every 3 hours at most.
+            if e.data.get("status") not in {"error", "rate_limited"}:
+                return
+            source, kind = e.data.get("source") or "erlc", e.data.get("kind") or "unknown"
+            title = {"erlc": "ER:LC API refused requests", "network": "Can't reach the ER:LC API",
+                     "hive": "Hive Dispatch error in the ER:LC integration"}.get(source, "ER:LC integration problem")
+            if kind == "bad_key":
+                title = "ER:LC rejected your API key"
+            elif kind == "rate_limited":
+                title = "ER:LC is rate limiting requests"
+            await notes.create(e.guild_id, "integration", title, body=str(e.data.get("detail") or "")[:300],
+                               severity="critical" if kind in {"bad_key", "key_banned"} else "warning",
+                               link="#/settings/integrations", permission="admin.erlc",
+                               dedupe_key=f"erlc:{source}:{kind}", window_seconds=3 * 3600)
 
         async def assessed(e: ev.Event) -> None:
             inc = await self.core.incidents.get(e.data.get("incident_id"))
@@ -432,6 +484,8 @@ class DispatchBot(commands.Bot):
             try:
                 await self.community.automation.run_due_schedules()
                 await self.community.verification.expire_old()
+                if tick % 15 == 1:
+                    await self.community.dm_applications.expire_idle()  # v6.0
             except Exception:
                 log.exception("Scheduled messages failed")
             for g in list(self.guilds):
@@ -441,6 +495,7 @@ class DispatchBot(commands.Bot):
                     if tick % 10 == 1:
                         await self.community.staff.tick(g.id)
                     await self.community.erlc_moderation.expire_tempbans(g.id)
+                    await self.community.weekly.tick(g.id)  # v6.0 weekly report (posts at most once per week)
                     if tick % 60 == 1:
                         await self.community.applications.tick(g.id)
                         from core import activity

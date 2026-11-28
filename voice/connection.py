@@ -35,6 +35,9 @@ DEFAULT_VOICE_SETTINGS = {
     "close_beep": True,
     "static": True,
     "require_wake_word": True,
+    # v6.0: Discord voice-state flags controlled from the dashboard (and kept across reconnects)
+    "self_mute": False,
+    "self_deaf": False,
     "half_duplex": True,
 }
 
@@ -160,7 +163,8 @@ class VoiceManager:
             else:
                 cls = voice_recv.VoiceRecvClient if want_recv else discord.VoiceClient
                 log.info("Connecting to voice channel %s with %s", channel.name, cls.__name__)
-                vc = await channel.connect(cls=cls, self_deaf=False, timeout=20, reconnect=True)
+                vc = await channel.connect(cls=cls, self_deaf=bool(settings.get("self_deaf")), self_mute=bool(settings.get("self_mute")),
+                                           timeout=20, reconnect=True)
             await self.update_settings(guild_id, channel_id=channel_id, autojoin=True)
             self.gs(guild_id).reconnect_failures = 0
             asyncio.create_task(self._report_dave(guild_id))
@@ -177,6 +181,28 @@ class VoiceManager:
         if vc:
             await vc.disconnect(force=True)
         await self.bus.publish(ev.VOICE_STATUS, guild_id)
+
+    async def set_self_state(self, guild_id: int, *, mute: Optional[bool] = None, deaf: Optional[bool] = None) -> dict:
+        """Discord self-mute / self-deafen for the bot (v6.0 dashboard controls).
+
+        Muted: the bot shows as muted in Discord and Hive Dispatch also stops speaking (announcements go to the text log).
+        Deafened: Discord stops sending audio to the bot, so listening is switched off while deafened."""
+        changes = {}
+        if mute is not None:
+            changes["self_mute"] = bool(mute)
+            changes["muted"] = bool(mute)
+        if deaf is not None:
+            changes["self_deaf"] = bool(deaf)
+        s = await self.update_settings(guild_id, **changes)
+        if deaf and s.get("listening"):
+            await self.disable_listening(guild_id)
+            s = await self.settings(guild_id)
+        vc = self.voice_client(guild_id)
+        if vc is not None:
+            guild = self.bot.get_guild(guild_id)
+            await guild.change_voice_state(channel=vc.channel, self_mute=bool(s["self_mute"]), self_deaf=bool(s["self_deaf"]))
+        await self.bus.publish(ev.VOICE_STATUS, guild_id)
+        return s
 
     async def _report_dave(self, guild_id: int) -> None:
         await asyncio.sleep(10)

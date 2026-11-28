@@ -84,6 +84,9 @@ class Settings:
 
     # ER:LC
     erlc_server_key: str = field(default_factory=lambda: _str("ERLC_SERVER_KEY"))
+    # v6.0: the Discord server the .env ERLC_SERVER_KEY belongs to (falls back to DEV_GUILD_ID). Without one the .env key
+    # is not used at all, so a public bot never shares one private server's key with every server it joins.
+    erlc_server_key_guild_id: int = field(default_factory=lambda: _int("ERLC_SERVER_KEY_GUILD_ID", 0) or _int("DEV_GUILD_ID", 0))
     erlc_global_key: str = field(default_factory=lambda: _str("ERLC_GLOBAL_KEY"))
     erlc_base_url: str = field(default_factory=lambda: _str("ERLC_BASE_URL", "https://api.erlc.gg"))
     erlc_poll_seconds: int = field(default_factory=lambda: max(3, _int("ERLC_POLL_SECONDS", 5)))
@@ -132,6 +135,12 @@ class Settings:
     whisper_model: str = field(default_factory=lambda: _str("WHISPER_MODEL", "base.en"))
     whisper_device: str = field(default_factory=lambda: _str("WHISPER_DEVICE", "cpu"))
     whisper_compute_type: str = field(default_factory=lambda: _str("WHISPER_COMPUTE_TYPE", "int8"))
+
+    # v6.0: who may approve and send update announcements (comma-separated Discord user IDs). The Discord application's
+    # owner (or its team members) can always do it; this only adds people.
+    bot_owner_ids: set = field(default_factory=lambda: {int(x) for x in _str("BOT_OWNER_IDS").replace(" ", "").split(",") if x.isdigit()})
+    # The public "Invite Hive Dispatch" link shown when someone mentions the bot.
+    invite_url: str = field(default_factory=lambda: _str("HIVE_INVITE_URL", "https://tinyurl.com/HiveDispatch"))
 
     # Testing
     test_mode: bool = field(default_factory=lambda: _bool("TEST_MODE", False))

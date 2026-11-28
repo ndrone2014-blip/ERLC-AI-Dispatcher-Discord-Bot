@@ -21,9 +21,13 @@ from security.secrets import SecretStore
 
 from .authentication import resolve_global_key, resolve_server_key
 from .client import ERLCClient, ERLCError
+from .errors import explain
 from .models import ServerSnapshot
 
 log = logging.getLogger(__name__)
+
+# Consecutive temporary failures before a problem is reported to staff (a single timeout is not news).
+TRANSIENT_GRACE = 3
 
 
 class GuildSync:
@@ -34,8 +38,11 @@ class GuildSync:
         self.client: Optional[ERLCClient] = None
         self.client_key: Optional[str] = None
         self.last_snapshot: Optional[ServerSnapshot] = None
-        self.status: str = "starting"      # starting | connected | error | not_configured | paused | disabled | rate_limited
+        # starting | connected | retrying | server_empty | error | not_configured | disabled | rate_limited
+        self.status: str = "starting"
         self.detail: str = ""
+        self.source: str = ""              # erlc | network | hive (who produced the last problem)
+        self.kind: str = ""                # erlc.errors.Explanation.kind
         self.recent_calls: list[dict] = []
 
 
@@ -99,11 +106,11 @@ class SyncManager:
             gs.client_key = key
         return gs.client
 
-    async def _set_status(self, gs: GuildSync, status: str, detail: str = "") -> None:
+    async def _set_status(self, gs: GuildSync, status: str, detail: str = "", *, source: str = "", kind: str = "") -> None:
         changed = (status, detail) != (gs.status, gs.detail)
-        gs.status, gs.detail = status, detail
+        gs.status, gs.detail, gs.source, gs.kind = status, detail, source, kind
         if changed:
-            await self.bus.publish(ev.ERLC_STATUS, gs.guild_id, status=status, detail=detail)
+            await self.bus.publish(ev.ERLC_STATUS, gs.guild_id, status=status, detail=detail, source=source, kind=kind)
 
     async def _ensure_state_row(self, guild_id: int) -> None:
         await self.db.execute("INSERT OR IGNORE INTO api_sync_state(guild_id) VALUES (?)", (guild_id,))
@@ -126,7 +133,11 @@ class SyncManager:
         try:
             snap = await client.get_server(players=True, emergency_calls=True)
         except ERLCError as e:
-            return False, e.friendly(), None
+            if e.server_empty:
+                # 422 / code 3002 comes after authentication, so the key itself was accepted.
+                return True, "Key accepted by ER:LC. Your private server is empty right now, so there's no live data yet.", None
+            x = explain(e)
+            return False, x.one_line(), None
         calls = "EmergencyCalls field returned" if snap.emergency_calls_present else "EmergencyCalls field NOT returned"
         return True, (f"Connected to '{snap.name}' — {snap.current_players}/{snap.max_players} players, "
                       f"{len(snap.emergency_calls)} active 911 call(s), {calls}. Latency {client.last_latency_ms} ms."), snap
@@ -155,7 +166,7 @@ class SyncManager:
                     snapshot = await client.get_server(players=True, emergency_calls=True, **flags)
                 except ERLCError as e:
                     # The extra live sections must never break 911 polling: drop them and retry once without.
-                    if not flags or e.fatal or e.rate_limited or e.code == 3002:
+                    if not flags or e.fatal or e.rate_limited or e.server_empty:
                         raise
                     self.live.extras_failed(gs.guild_id, e.friendly())
                     snapshot = await client.get_server(players=True, emergency_calls=True)
@@ -188,26 +199,43 @@ class SyncManager:
             except asyncio.CancelledError:
                 raise
             except ERLCError as e:
+                x = explain(e)
+                if e.server_empty:
+                    # Not an error: ER:LC only answers while someone is in the private server.
+                    failures = 0
+                    await self._record_empty(gs)
+                    if self.live is not None:
+                        try:
+                            await self.live.server_offline(gs.guild_id)
+                        except Exception:
+                            log.exception("ER:LC live offline handling failed")
+                    await self._set_status(gs, "server_empty", x.detail, source="erlc", kind=x.kind)
+                    await self._sleep(gs, max(10.0, self.poll_seconds * 2))
+                    continue
                 failures += 1
                 await self._record_error(gs, e, failures)
-                if e.code == 3002 and self.live is not None:  # private server offline = nobody in-game
-                    try:
-                        await self.live.server_offline(gs.guild_id)
-                    except Exception:
-                        log.exception("ER:LC live offline handling failed")
+                # Short blips (one timeout, one 500) fix themselves: only report a problem that persists.
+                persistent = failures >= TRANSIENT_GRACE or not x.retryable
                 if e.rate_limited:
-                    await self._set_status(gs, "rate_limited", f"Rate limited, retrying in {int(e.retry_after or 5)}s")
+                    status = "rate_limited" if persistent else "retrying"
+                    await self._set_status(gs, status, x.one_line() if persistent else "Rate limited — waiting as ER:LC asked",
+                                           source="erlc", kind=x.kind)
                     await self._sleep(gs, (e.retry_after or 5) + 0.5)
                 elif e.fatal:
-                    await self._set_status(gs, "error", e.friendly() + " — set a new key with /settings erlc-key (or the ER:LC panel)")
+                    await self._set_status(gs, "error", x.one_line(), source=x.source, kind=x.kind)
                     await self._sleep(gs, 300)  # do not hammer the API with a bad key; config change wakes us
                 else:
-                    await self._set_status(gs, "error", e.friendly())
+                    if persistent:
+                        await self._set_status(gs, "error", x.one_line(), source=x.source, kind=x.kind)
+                    else:
+                        await self._set_status(gs, "retrying", f"{x.title} — retrying ({failures}/{TRANSIENT_GRACE})",
+                                               source=x.source, kind=x.kind)
                     await self._sleep(gs, min(120, self.poll_seconds * (2 ** min(failures, 5))))
             except Exception as e:  # pragma: no cover - defensive
                 failures += 1
                 log.exception("Unexpected ER:LC sync error for guild %s", gs.guild_id)
-                await self._set_status(gs, "error", f"Internal error: {e.__class__.__name__}")
+                await self._set_status(gs, "error", f"Hive Dispatch internal error while reading ER:LC data ({e.__class__.__name__}). "
+                                       "It was written to the bot's log.", source="hive", kind="internal")
                 await self._sleep(gs, min(120, self.poll_seconds * (2 ** min(failures, 5))))
 
     # ------------------------------------------------------------------ v5.0 live management
@@ -215,7 +243,7 @@ class SyncManager:
         """Run an in-game command as Virtual Server Management. Raises ERLCError (with a friendly message)."""
         client = await self._client_for(self.state(guild_id))
         if client is None:
-            raise ERLCError("No ER:LC server key configured.", None, 2000)
+            raise ERLCError("No ER:LC server key configured.", None, 2000, source="hive")
         out = await client.run_command(command)
         self.trigger(guild_id)  # refresh the player list soon after
         return out
@@ -223,7 +251,7 @@ class SyncManager:
     async def get_bans(self, guild_id: int) -> dict[str, str]:
         client = await self._client_for(self.state(guild_id))
         if client is None:
-            raise ERLCError("No ER:LC server key configured.", None, 2000)
+            raise ERLCError("No ER:LC server key configured.", None, 2000, source="hive")
         return await client.get_bans()
 
     def _interval(self, client: ERLCClient) -> float:
@@ -237,8 +265,13 @@ class SyncManager:
                 interval = max(interval, left / max(1, r.remaining))
         return interval
 
+    async def _record_empty(self, gs: GuildSync) -> None:
+        await self.db.execute("UPDATE api_sync_state SET connected = 1, current_players = 0, last_attempt_at = ? WHERE guild_id = ?",
+                              (iso_now(), gs.guild_id))
+
     async def _record_error(self, gs: GuildSync, e: ERLCError, failures: int) -> None:
-        log.warning("ER:LC sync failed for guild %s (%s consecutive): %s", gs.guild_id, failures, e.friendly())
+        log.log(logging.WARNING if failures >= TRANSIENT_GRACE else logging.INFO,
+                "ER:LC sync failed for guild %s (%s consecutive, source=%s): %s", gs.guild_id, failures, e.source, e.friendly())
         await self.db.execute(
             "UPDATE api_sync_state SET connected = 0, last_error_at = ?, last_error = ?, consecutive_failures = ? WHERE guild_id = ?",
             (iso_now(), e.friendly()[:300], failures, gs.guild_id))

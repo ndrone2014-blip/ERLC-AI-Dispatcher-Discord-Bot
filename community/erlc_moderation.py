@@ -89,9 +89,10 @@ class ErlcModerationService:
         try:
             await self.erlc.run_command(guild_id, command)
             return "sent", f"Sent: {command}"
-        except Exception as e:  # ERLCError has a friendly message
-            msg = e.friendly() if hasattr(e, "friendly") else str(e)
-            return "failed", msg[:300]
+        except Exception as e:  # explained honestly: who refused it and why (v6.0)
+            from erlc.errors import explain
+            x = explain(e, for_command=True)
+            return "failed", f"{x.title} ({x.as_dict()['source_label']}): {x.detail}"[:300]
 
     # ------------------------------------------------------------------ records
     @staticmethod

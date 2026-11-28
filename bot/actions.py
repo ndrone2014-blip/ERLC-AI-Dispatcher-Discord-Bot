@@ -79,6 +79,10 @@ class BotActions(DiscordActions):
         role = g.get_role(int(role_id))
         if role is None:
             return f"Role {role_id} no longer exists."
+        if not (g.me.guild_permissions.manage_roles or g.me.guild_permissions.administrator):
+            return "The bot is missing the Manage Roles permission."
+        if role.managed:
+            return f"@{role.name} is managed by an integration and can't be given by bots."
         if role >= g.me.top_role:
             return f"The @{role.name} role is above the bot's highest role. Move the bot's role higher in Server Settings → Roles."
         m = await self._member(guild_id, user_id)
@@ -239,6 +243,76 @@ class BotActions(DiscordActions):
             return None
         return {"id": str(g.id), "name": g.name, "member_count": g.member_count, "icon_url": g.icon.url if g.icon else None,
                 "owner_id": str(g.owner_id)}
+
+    # ------------------------------------------------------------------ v6.0
+    def guild_health(self, guild_id):
+        g = self._guild(guild_id)
+        if g is None or g.me is None:
+            return None
+        me = g.me
+        perms = me.guild_permissions
+        names = ["administrator", "view_channel", "send_messages", "embed_links", "manage_roles", "manage_channels", "moderate_members",
+                 "kick_members", "ban_members", "manage_nicknames", "connect", "speak", "read_message_history", "manage_guild"]
+        roles = [{"id": str(r.id), "name": r.name, "managed": r.managed, "assignable": (r < me.top_role) and not r.managed,
+                  "color": f"#{r.color.value:06x}" if r.color.value else None}
+                 for r in sorted(g.roles, key=lambda r: -r.position) if not r.is_default()]
+        text = [{"id": str(c.id), "name": c.name, "category": c.category.name if c.category else "",
+                 "can_send": c.permissions_for(me).send_messages and c.permissions_for(me).view_channel} for c in g.text_channels]
+        voice = [{"id": str(c.id), "name": c.name, "category": c.category.name if c.category else "",
+                  "can_join": c.permissions_for(me).connect, "can_speak": c.permissions_for(me).speak,
+                  "members": sum(1 for m in c.members if not m.bot)} for c in list(g.voice_channels) + list(g.stage_channels)]
+        return {"permissions": {n: bool(getattr(perms, n, False)) for n in names}, "top_role_position": me.top_role.position,
+                "top_role": me.top_role.name, "role_count": len(g.roles), "roles": roles, "text_channels": text, "voice_channels": voice}
+
+    def guilds(self):
+        return [{"id": str(g.id), "name": g.name, "owner_id": str(g.owner_id) if g.owner_id else None} for g in self.bot.guilds]
+
+    async def ban_entry(self, guild_id, user_id):
+        g = self._guild(guild_id)
+        if g is None:
+            return None
+        try:
+            entry = await g.fetch_ban(discord.Object(id=int(user_id)))
+        except discord.NotFound:
+            return None
+        except discord.HTTPException:
+            log.warning("Could not check the ban list of %s (missing Ban Members?)", guild_id)
+            return None
+        return {"reason": entry.reason}
+
+    async def create_log_channels(self, guild_id, specs, viewer_role_ids):
+        g = self._guild(guild_id)
+        if g is None:
+            return [], "The bot is not in that server."
+        me = g.me
+        if not (me.guild_permissions.manage_channels or me.guild_permissions.administrator):
+            return [], "The bot needs the Manage Channels permission to create log channels."
+        out = []
+        existing = {c.name: c for c in g.text_channels}
+        for spec in specs[:5]:  # never more than five channels
+            ch = existing.get(spec["name"])
+            if ch is not None:
+                p = ch.permissions_for(me)
+                if not (p.view_channel and p.send_messages and p.embed_links):
+                    try:
+                        await ch.set_permissions(me, view_channel=True, send_messages=True, embed_links=True, reason="Hive Dispatch logging")
+                    except discord.HTTPException as e:
+                        return out, f"#{ch.name} exists but the bot can't post there: {_err(e)}"
+                out.append({"key": spec["key"], "id": str(ch.id), "name": ch.name, "created": False})
+                continue
+            overwrites = {g.default_role: discord.PermissionOverwrite(view_channel=False),
+                          me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, read_message_history=True)}
+            for rid in viewer_role_ids:
+                role = g.get_role(int(rid))
+                if role is not None and not role.is_default():
+                    overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True)
+            try:
+                ch = await g.create_text_channel(spec["name"], topic=spec.get("topic"), overwrites=overwrites,
+                                                 reason="Hive Dispatch one-click logging setup")
+            except discord.HTTPException as e:
+                return out, f"Could not create #{spec['name']}: {_err(e)}"
+            out.append({"key": spec["key"], "id": str(ch.id), "name": ch.name, "created": True})
+        return out, None
 
 
 def member_dict(m: discord.Member) -> dict:

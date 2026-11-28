@@ -76,6 +76,8 @@ class ErlcLive:
         self.notify = notify                 # NotificationService.create (set by the bot)
         self.enabled_check = enabled_check   # per-guild toggle for the extra sections
         self._states: dict[int, LiveState] = {}
+        # v6.0: called as hook(guild_id, sections) after every successful poll (mod-call alerts, kill-log forwarding).
+        self.section_hooks: list[Callable[[int, dict], Awaitable[Any]]] = []
 
     def state(self, guild_id: int) -> LiveState:
         st = self._states.get(guild_id)
@@ -164,7 +166,13 @@ class ErlcLive:
         st.server_name, st.current_players, st.max_players, st.join_key = snap.name, snap.current_players, snap.max_players, snap.join_key
         st.updated_at, st.updated_mono, st.offline = now, time.monotonic(), False
         st.sections = self._sections(snap.raw or {})
-        return await self._apply(st, current, now)
+        result = await self._apply(st, current, now)
+        for hook in self.section_hooks:
+            try:
+                await hook(guild_id, st.sections)
+            except Exception:
+                log.exception("ER:LC section hook failed for guild %s", guild_id)
+        return result
 
     async def server_offline(self, guild_id: int) -> dict:
         """The API reported the private server offline (error 3002): everyone who was online has left."""
@@ -205,7 +213,8 @@ class ErlcLive:
             await self._record_activity(gid, joins, leaves)
             if joins:
                 await self._bolo_matches(gid, joins)
-            await self.bus.publish("erlc.players", gid, joins=len(joins), leaves=len(leaves))
+            await self.bus.publish("erlc.players", gid, joins=len(joins), leaves=len(leaves),
+                                   join_ids=[str(p["roblox_id"]) for p in joins][:100], leave_ids=[str(p["roblox_id"]) for p in leaves][:100])
         return {"joins": joins, "leaves": leaves, "baseline": False}
 
     async def _record_activity(self, gid: int, joins: list[dict], leaves: list[dict]) -> None:

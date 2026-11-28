@@ -1,9 +1,9 @@
 # Core
 discord.py[voice]>=2.7.1,<2.8
-aiohttp>=3.9
+aiohttp>=3.13.3,<4          # 3.13.3+: request-smuggling fixes (CVE-2025-53643, CVE-2025-69224)
 aiosqlite>=0.20
 python-dotenv>=1.0
-cryptography>=42
+cryptography>=44
 numpy>=1.26
 
 # Voice receive (officer speech). Alpha library - see docs/VOICE.md for DAVE caveats.

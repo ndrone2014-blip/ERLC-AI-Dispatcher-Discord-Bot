@@ -1,9 +1,9 @@
-"""Information commands (Thanksgiving Update): /about /statistics /ping /version (and the /help content)."""
+"""Information commands: /about /statistics /ping /version, and the /help system (v6.0: built from the live command tree)."""
 from __future__ import annotations
 
 import datetime as dt
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 from discord import app_commands
@@ -17,99 +17,124 @@ from database.models import PRIORITIES, PRIORITY_LABEL, loads, parse_iso, utcnow
 if TYPE_CHECKING:
     from bot.client import DispatchBot
 
-HELP_SECTIONS: dict[str, tuple[str, list[tuple[str, str]]]] = {
-    "dispatch": ("🚨 Dispatch", [
-        ("/dispatch ask", "Talk to dispatch in plain language — report an emergency, set status, ask questions"),
-        ("/911", "Submit a roleplay 911 call with a form"),
-        ("/incident-view · /incident-update · /incident-close · /incident-close-all", "View, update or close an incident (or close them all)"),
-        ("/incident view|create|note|priority|close|history", "Full incident toolkit"),
-        ("/calls", "All active incidents"),
-        ("/priority", "Approve or change a priority (supervisors)"),
-        ("/bolo create|list|clear", "Be On the Look Out alerts"),
-        ("/broadcast", "Radio broadcast to all units"),
-    ]),
-    "units": ("🚓 Units", [
-        ("/unit-register", "Register name, callsign and department"),
-        ("/unit-status", "Available, En Route, On Scene, Busy, Returning, Out of Service…"),
-        ("/unit-assign · /unit-unassign", "Assign / clear units (dispatchers)"),
-        ("/unit-list · /available-units", "Unit board and availability"),
-        ("/backup", "Request backup (routine, urgent, emergency)"),
-        ("/attach · /detach", "Attach yourself to a call"),
-    ]),
-    "admin": ("🛠️ Administration", [
-        ("/setup-guide", "Step-by-step setup: dashboards, ER:LC API key, AI, roles, logs"),
-        ("/setup run", "Dispatch Only, Dispatch + Logs, Full or Custom"),
-        ("/settings view|…", "Response style, dispatch channel, categories, embeds, ER:LC key…"),
-        ("/dashboard status|enable|disable|preset", "Optional dashboards"),
-        ("/logs settings|channel|create|toggle|route|view", "Professional logging"),
-        ("/departments list|add|remove|status-add|status-remove", "Departments and unit statuses"),
-        ("/permissions view|map|set", "Role → permission groups"),
-        ("/reset-settings", "Reset settings (data is kept)"),
-    ]),
-    "ai": ("🧠 AI", [
-        ("/ai-status", "Connection status and the active provider"),
-        ("/ai-provider list|guide|key|prefer|mode|enable", "15 providers, free-first, per-server keys"),
-        ("/ai-test", "Test providers"),
-        ("/ai-model", "Pick a model per provider"),
-        ("/ai-failover", "Automatic failover on/off and the try order"),
-    ]),
-    "community": ("👥 Community", [
-        ("/verify · /verification lookup|link|unlink|sync|roles|panel|history|status", "Roblox account verification"),
-        ("/profile · /member info|note", "Member profiles and staff notes"),
-        ("/apply · /application list|review|note|respond|mine|preset|toggle", "Applications and reviews"),
-        ("/session create|start|end|list|join", "Community sessions with reminders"),
-        ("/announcement", "Send text or a saved embed template"),
-        ("/ask", "Ask Hive: active calls, units, shifts, sessions, verification…"),
-    ]),
-    "staff": ("🧑‍✈️ Staff & Moderation", [
-        ("/staff add|promote|demote|remove|info|list|note|leave", "Staff team management"),
-        ("/shift start|end|note|status|active|leaderboard", "Shifts and on-duty tracking"),
-        ("/warn · /timeout · /kick · /ban · /unban", "Moderation actions (numbered cases)"),
-        ("/history · /case view|revoke|edit", "Moderation history and cases"),
-        ("/report-member", "Privately report a member to moderators"),
-    ]),
-    "info": ("ℹ️ Information", [
-        ("/help", "This menu"), ("/about", "About Hive Dispatch"), ("/statistics", "Dispatch statistics"),
-        ("/ping", "Latency check"), ("/version", "Version and release notes"),
-        ("/server-info · /bot-info", "Server overview and bot status"),
-        ("/dashboard web", "Link to the web dashboard"),
-        ("/voice join|leave|listen|mute|test|diagnose", "Dispatcher voice"),
-    ]),
-}
+_HELP_CACHE: dict[str, Any] = {}
+PER_PAGE = 6
 
 
-def help_embed(section: str, look: E.Look) -> discord.Embed:
+def help_catalogue(bot: "DispatchBot") -> dict[str, list[dict]]:
+    """Built from the live command tree (v6.0): only commands the bot really has, always up to date."""
+    if "data" not in _HELP_CACHE:
+        from bot.help_catalog import describe, walk_tree
+        _HELP_CACHE["data"] = describe(walk_tree(list(bot.tree.get_commands())))
+    return _HELP_CACHE["data"]
+
+
+def _cmd_value(c: dict, perms: Optional[set]) -> str:
+    lines = [E.safe(c["description"], 180)]
+    if c["permissions"]:
+        locked = perms is not None and not any(p in perms for p in c["permissions"])
+        lines.append(("🔒 " if locked else "🔑 ") + "**Permission:** " + " · ".join(f"`{p}`" for p in c["permissions"])
+                     + (" — you don't have it" if locked else ""))
+    elif c.get("discord_permission"):
+        lines.append("🔑 **Discord permission:** " + ", ".join(f"`{p}`" for p in c["discord_permission"][:3]))
+    else:
+        lines.append("🔓 **Permission:** everyone")
+    if c["params"]:
+        opts = []
+        for p in c["params"][:6]:
+            txt = f"`{p['name']}`{'' if p['required'] else ' *(optional)*'}"
+            if p.get("choices"):
+                txt += f" ({', '.join(p['choices'][:4])}{'…' if len(p['choices']) > 4 else ''})"
+            opts.append(txt)
+        lines.append("⚙️ **Options:** " + ", ".join(opts))
+    lines.append(f"💡 `{E.safe(c['example'], 150)}`")
+    if c.get("limitation"):
+        lines.append(f"⚠️ {E.safe(c['limitation'], 200)}")
+    out = "\n".join(lines)
+    return out[:1020] + "…" if len(out) > 1024 else out
+
+
+def help_embed(bot: "DispatchBot", section: str, look: E.Look, page: int = 0, perms: Optional[set] = None) -> discord.Embed:
+    from bot.help_catalog import CATEGORIES
+    data = help_catalogue(bot)
     if section == "home":
-        e = E.base(f"📡 {NAME} — Help", look=look, description=(
-            "Talk to dispatch naturally: *“we have a vehicle crash at the bank”*, *“need EMS at the gas station”*, "
-            "*“show me 10-8”*. Use the dispatch channel, `/dispatch ask`, or the 📻 radio.\n\n"
-            "In-game 911 calls arrive automatically through the official ER:LC API.\n"
-            "New here? Run **`/setup-guide`**. Pick a category below for every command."))
-        for key, (title, items) in HELP_SECTIONS.items():
-            e.add_field(name=title, value=f"{len(items)} commands", inline=True)
-        e.add_field(name="Roleplay only", value="Hive Dispatch is part of a roleplay community — not a real emergency service.",
+        total = sum(len(v) for v in data.values())
+        e = E.base(f"🐝 {NAME} — Help", look=look, description=(
+            "Talk to dispatch naturally: *“we have a vehicle crash at the bank”*, *“need EMS at the gas station”*. "
+            "Use the dispatch channel, `/dispatch ask`, or the 📻 radio. In-game 911 calls arrive automatically through the official ER:LC API.\n\n"
+            f"**{total} commands** in {sum(1 for v in data.values() if v)} categories. Pick one below. "
+            "🔑 shows the permission a command needs; 🔒 means your roles don't include it.\n"
+            "New here? Run **`/setup-guide`**."))
+        for key, title, desc in CATEGORIES:
+            if data.get(key):
+                e.add_field(name=title, value=f"{desc}\n`{len(data[key])} command{'s' if len(data[key]) != 1 else ''}`", inline=True)
+        e.add_field(name="Roleplay only", value="Hive Dispatch is part of a roleplay community — not a real emergency service. 100% free.",
                     inline=False)
         return e
-    title, items = HELP_SECTIONS[section]
-    e = E.base(f"{title} Commands", look=look)
-    for cmd, desc in items:
-        e.add_field(name=cmd, value=desc, inline=False)
+    title = next((t for k, t, _ in CATEGORIES if k == section), section)
+    items = data.get(section, [])
+    pages = max(1, -(-len(items) // PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    e = E.base(f"{title} Commands", look=look, description=next((d for k, _, d in CATEGORIES if k == section), None))
+    for c in items[page * PER_PAGE:(page + 1) * PER_PAGE]:
+        e.add_field(name=c["name"][:256], value=_cmd_value(c, perms), inline=False)
+    if not items:
+        e.description = "No commands in this category yet."
+    e.set_footer(text=f"Page {page + 1} of {pages} • {look.footer()}")
     return e
 
 
 class HelpView(discord.ui.View):
-    def __init__(self, look: E.Look):
-        super().__init__(timeout=300)
-        self.look = look
-        sel = discord.ui.Select(placeholder="Choose a category…", options=[discord.SelectOption(label="Overview", value="home", emoji="📡")]
-                                + [discord.SelectOption(label=t.split(" ", 1)[1], value=k, emoji=t.split(" ", 1)[0])
-                                   for k, (t, _) in HELP_SECTIONS.items()])
-        sel.callback = self._pick
-        self.sel = sel
-        self.add_item(sel)
+    """Category menu + page buttons (v6.0)."""
+
+    def __init__(self, bot: "DispatchBot", look: E.Look, perms: Optional[set] = None):
+        super().__init__(timeout=600)
+        from bot.help_catalog import CATEGORIES
+        self.bot, self.look, self.perms = bot, look, perms
+        self.section, self.page = "home", 0
+        data = help_catalogue(bot)
+        opts = [discord.SelectOption(label="Overview", value="home", emoji="🐝")]
+        for k, t, d in CATEGORIES:
+            if data.get(k):
+                emoji, label = t.split(" ", 1)
+                opts.append(discord.SelectOption(label=label, value=k, emoji=emoji, description=f"{d} ({len(data[k])})"[:100]))
+        self.sel = discord.ui.Select(placeholder="Choose a category…", options=opts[:25], row=0)
+        self.sel.callback = self._pick
+        self.add_item(self.sel)
+        self.prev = discord.ui.Button(label="Previous", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
+        self.next = discord.ui.Button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
+        self.home = discord.ui.Button(label="Overview", emoji="🏠", style=discord.ButtonStyle.secondary, row=1)
+        self.prev.callback, self.next.callback, self.home.callback = self._prev, self._next, self._home
+        for b in (self.prev, self.next, self.home):
+            self.add_item(b)
+        self._sync()
+
+    def _sync(self) -> None:
+        n = len(help_catalogue(self.bot).get(self.section, [])) if self.section != "home" else 0
+        pages = max(1, -(-n // PER_PAGE))
+        self.prev.disabled = self.section == "home" or self.page <= 0
+        self.next.disabled = self.section == "home" or self.page >= pages - 1
+        self.home.disabled = self.section == "home"
+
+    async def _show(self, interaction: discord.Interaction) -> None:
+        self._sync()
+        await interaction.response.edit_message(embed=help_embed(self.bot, self.section, self.look, self.page, self.perms), view=self)
 
     async def _pick(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=help_embed(self.sel.values[0], self.look), view=self)
+        self.section, self.page = self.sel.values[0], 0
+        await self._show(interaction)
+
+    async def _prev(self, interaction: discord.Interaction):
+        self.page -= 1
+        await self._show(interaction)
+
+    async def _next(self, interaction: discord.Interaction):
+        self.page += 1
+        await self._show(interaction)
+
+    async def _home(self, interaction: discord.Interaction):
+        self.section, self.page = "home", 0
+        await self._show(interaction)
 
 
 async def statistics_data(bot: "DispatchBot", guild_id: int) -> dict:
@@ -162,7 +187,7 @@ class HiveInfoCog(commands.Cog):
     @app_commands.command(name="version", description="Version and what's new in this release")
     async def version(self, interaction: discord.Interaction):
         look = await E.look_for(self.bot, interaction.guild_id)
-        e = E.base(f"🦃 {NAME} — {RELEASE}", look=look, colour=0xD9822B, url=REPO_URL,
+        e = E.base(f"🐝 {NAME} — {RELEASE}", look=look, colour=0xF2B233, url=REPO_URL,
                    description=f"**Version {VERSION}** · released {RELEASE_DATE}\n\n" + "\n".join(f"• {h}" for h in HIGHLIGHTS))
         e.add_field(name="Credits", value=CREDIT, inline=False)
         await reply(interaction, embed=e)

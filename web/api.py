@@ -37,6 +37,8 @@ class Ctx:
     body: dict[str, Any] = field(default_factory=dict)
     params: dict[str, str] = field(default_factory=dict)
     username: str = ""
+    is_owner: bool = False        # dashboard owner (Discord server owner or a co-owner they named)
+    is_guild_owner: bool = False  # the Discord server owner themself
 
     def need(self, perm: str) -> None:
         if perm not in self.perms:
@@ -82,29 +84,34 @@ def _opt_int(v: Any) -> Optional[int]:
 # you can't open, but every API route checks again on its own.
 NAV = [
     ("Overview", [("dashboard", "Dashboard", "dashboard.view"), ("activity", "Activity feed", "dashboard.view"),
-                  ("analytics", "Analytics", "analytics.view")]),
-    ("ER:LC", [("erlc", "Live server", "erlc.view"), ("erlc/players", "Players", "erlc.view")]),
-    ("Moderation", [("moderation", "Moderation center", ("mod.view", "erlc.view")), ("moderation/records", "In-game records", "erlc.view"),
+                  ("analytics", "Analytics", "analytics.view"), ("health", "Setup health check", "dashboard.view"),
+                  ("updates", "What's new", "dashboard.view")]),
+    ("ER:LC", [("erlc", "Live server", "erlc.view"), ("erlc/players", "Players", "erlc.view"),
+               ("erlc/automation", "ER:LC automations", "admin.config")]),
+    ("Moderation", [("mp", "Moderator Panel", "modpanel.view"), ("moderation", "Moderation center", ("mod.view", "erlc.view")),
+                    ("moderation/records", "In-game records", "erlc.view"),
                     ("moderation/discord", "Discord cases", "mod.view"), ("moderation/active", "Active punishments", ("mod.view", "erlc.view")),
                     ("moderation/reports", "Member reports", "mod.reports_manage"), ("moderation/staff", "Staff records", ("mod.view", "erlc.view")),
+                    ("moderation/presets", "Punishment presets", "mod.view"), ("moderation/appeals", "Ban appeals", "mod.manage"),
                     ("moderation/settings", "Moderation settings", "admin.config")]),
     ("BOLOs", [("bolos", "BOLO board", "bolo.view")]),
     ("Staff", [("staff/overview", "Staff overview", "staff.view"), ("shifts", "Shifts", "shift.self"), ("staff/leave", "Leave (LOA)", "shift.self"),
                ("staff", "Staff directory", "staff.view"), ("staff/settings", "Staff settings", "staff.manage")]),
     ("Dispatch", [("dispatch", "Dispatch center", "incident.view"), ("incidents", "Incident history", "incident.view"),
                   ("units", "Units", "incident.view"), ("dispatch/settings", "Dispatch settings", "admin.config")]),
+    ("Discord", [("discord", "Discord settings", "discord.manage"), ("voice", "Voice", "voice.control")]),
     ("Community", [("members", "Members", "members.view"), ("verification", "Verification", "verification.manage"),
                    ("applications", "Applications", "application.review"), ("sessions", "Sessions", "session.view"),
-                   ("announcements", "Announcements", "announcement.send")]),
+                   ("announcements", "Announcements", "announcement.send"), ("reports/weekly", "Weekly report", "admin.config")]),
     ("Automation", [("automation", "Automations", "automation.manage"), ("automation/schedules", "Scheduled messages", "automation.manage")]),
-    ("Logging", [("logs", "Log viewer", "logs.view"), ("logs/audit", "Audit log", "logs.view"), ("logs/settings", "Log routing", "admin.config")]),
+    ("Logging", [("logs", "Log viewer", "logs.view"), ("logs/audit", "Audit log", "logs.view"), ("logs/settings", "Log routing & setup", "admin.config")]),
     ("Bot", [("embeds", "Embed builder", "embeds.manage"), ("welcome", "Welcome messages", "embeds.manage"),
              ("commands", "Slash commands", "dashboard.view"), ("bot/appearance", "Appearance", "admin.config")]),
     ("AI system", [("ai", "Providers", "admin.ai"), ("ai/personality", "Dispatcher personality", "admin.config"),
                    ("ai/usage", "AI usage", "admin.ai")]),
-    ("Settings", [("settings", "General", "admin.config"), ("settings/permissions", "Permissions", "admin.permissions"),
-                  ("settings/notifications", "Notifications", "admin.config"), ("settings/integrations", "Integrations", "dashboard.view"),
-                  ("settings/security", "Security", "dashboard.view")]),
+    ("Settings", [("settings", "General", "admin.config"), ("settings/integrations", "Integrations & ER:LC API", "dashboard.view"),
+                  ("settings/access", "Access & join codes", "admin.permissions"), ("settings/permissions", "Role permissions", "admin.permissions"),
+                  ("settings/notifications", "Notifications", "admin.config"), ("settings/security", "Security", "dashboard.view")]),
 ]
 
 
@@ -112,11 +119,13 @@ def nav_allowed(perm, perms: set[str]) -> bool:
     return any(p in perms for p in perm) if isinstance(perm, tuple) else perm in perms
 
 
-# v5.0 routes are registered first so their specific paths win over older patterns like /moderation/{n}.
+# v6.0 and v5.0 routes are registered first so their specific paths win over older patterns like /moderation/{n}.
+from .api_v6 import ReleaseApi  # noqa: E402
+from .api_modpanel import ModPanelApi  # noqa: E402
 from .api_v5 import PlatformApi  # noqa: E402
 
 
-class Api(PlatformApi):
+class Api(ReleaseApi, ModPanelApi, PlatformApi):
     def __init__(self, bot):
         self.bot = bot
         self._compiled = [(m, _compile(p), getattr(self, h), perm) for m, p, h, perm in ROUTES]
@@ -130,6 +139,11 @@ class Api(PlatformApi):
         return self.bot.core
 
     async def dispatch(self, method: str, path: str, ctx: Ctx) -> Any:
+        # v6.0: the Moderator Panel is a separate surface. Someone with Moderator Panel access but no dashboard access
+        # can only reach /mp/ routes, however they craft the URL.
+        if "dashboard.view" not in ctx.perms and not path.startswith("/mp/"):
+            raise ApiError(403, "Your access is limited to the Moderator Panel." if "modpanel.view" in ctx.perms
+                           else "Your roles don't give you access to this server's dashboard.")
         allowed_methods = []
         for m, rx, handler, perm in self._compiled:
             match = rx.match(path)
@@ -1287,21 +1301,7 @@ class Api(PlatformApi):
         await self.c.audit.record(ctx.guild_id, ctx.user_id, "settings.channels", None, {k: str(v) for k, v in ctx.body.items()})
         return await self.settings(ctx)
 
-    @route("POST", "/settings/erlc-key", "admin.erlc")
-    async def settings_erlc_key(self, ctx: Ctx):
-        """Write-only. The key is tested against the ER:LC API before it is saved (encrypted)."""
-        from erlc.authentication import SERVER_KEY_NAME, looks_like_server_key
-        key = str(ctx.b("key") or "").strip()
-        if not looks_like_server_key(key):
-            raise ApiError(400, "That doesn't look like an ER:LC server key (in-game: Settings → API).")
-        ok, msg, _ = await self.bot.sync.test_connection(ctx.guild_id, key)
-        if not ok:
-            raise ApiError(400, f"Key not saved — the ER:LC API rejected it: {msg}")
-        await self.bot.secrets.set(ctx.guild_id, SERVER_KEY_NAME, key, ctx.user_id)
-        await self.c.audit.record(ctx.guild_id, ctx.user_id, "erlc.key_set")
-        self.bot.sync.start_guild(ctx.guild_id)
-        await self.bot.sync.reset_client(ctx.guild_id)
-        return {"ok": True, "message": msg}
+    # POST /settings/erlc-key lives in api_v6.py (v6.0: write-only, explained errors, masked response).
 
     @route("PUT", "/settings/erlc-monitoring", "admin.erlc")
     async def settings_erlc_monitoring(self, ctx: Ctx):
@@ -1378,10 +1378,14 @@ class Api(PlatformApi):
                          {"name": "In-game 911 calls", "available": True, "how": "Polled from the official ER:LC API (GET /v2/server, EmergencyCalls)"},
                          {"name": "Server name and player count", "available": True, "how": "Official ER:LC API"},
                          {"name": "Event webhooks", "available": bool(s.webhook_enabled), "how": "Optional; needs a public HTTPS address"},
-                         {"name": "Running in-game commands", "available": False,
-                          "how": "Supported by the API but not exposed by Hive Dispatch for safety. Use the in-game console."},
-                         {"name": "Staff or player bans in ER:LC", "available": False,
-                          "how": "Not part of what Hive Dispatch manages. Handle bans in game; record them as a case here."}]},
+                         {"name": "Live players, staff, join/kill/command logs, mod calls", "available": True,
+                          "how": "Official ER:LC API (GET /v2/server sections), refreshed every poll"},
+                         {"name": "Running in-game commands", "available": True,
+                          "how": "POST /v2/server/command as Virtual Server Management (Live server → Server console). ER:LC decides "
+                                 "which commands the API may run and allows about one every 5 seconds."},
+                         {"name": "In-game bans list", "available": True, "how": "Official v1 ban list endpoint, when ER:LC returns it"},
+                         {"name": "Player inventories, vehicles' owners, chat logs", "available": False,
+                          "how": "Not offered by the official ER:LC API, so Hive Dispatch doesn't show them"}]},
             "roblox": {"profile_code": True, "oauth_configured": self.c.verification.oauth_available(),
                        "oauth_ready": self.c.verification.oauth_available() and bool(s.dashboard_public_url)},
             "ai": {"providers_ready": sum(1 for p in providers if p["configured"] and p["enabled"]), "providers_total": len(providers)},

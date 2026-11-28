@@ -1,18 +1,18 @@
 """Release information."""
 NAME = "Hive Dispatch | ERLC"
-VERSION = "5.0.1"
-RELEASE = "Platform Overhaul"
-RELEASE_DATE = "2026-11-27"
+VERSION = "6.0.0"
+RELEASE = "Public Release"
+RELEASE_DATE = "2026-11-28"
 REPO_URL = "https://github.com/ndrone2014-blip/ERLC-AI-Dispatcher-Discord-Bot"
 CREDIT = "Developed by Drone Hive Studios | Developer @ndrone40"
 
 HIGHLIGHTS = [
-    "🖥️ Brand-new dark dashboard: sidebar, command palette (Ctrl K), notification center, skeleton loading, phone layouts",
-    "⚡ No more page reloads: live updates change only what changed and keep your scroll, tabs and typing",
-    "🎮 ER:LC live server: players, in-game staff, joins & leaves, join/kill/command logs, mod calls, ban list, server console",
-    "🚔 Moderation center: in-game warn / kick / ban / temp ban / unban with optional in-game execution, player profiles, stats",
-    "👁️ BOLO board: priorities, linked players, notes, close/reopen, alerts when a BOLO player joins (never an auto-ban)",
-    "👥 Staff overview: availability, hours, performance, LOA requests and approvals from the dashboard",
-    "📰 Activity feed with filters, search and pagination; global search across players, members, cases and BOLOs",
+    "🔐 Dashboard access control: custom permission groups linked to Discord roles, co-owners and staff join codes",
+    "🛡️ New Moderator Panel: staff moderate without full dashboard access (Discord + in-game, history, notes, appeals)",
+    "🎮 ER:LC server console fixed: per-bucket rate limits, history, and the real reason when ER:LC refuses a command",
+    "🧭 Discord management: auto roles, welcome & goodbye, staff roles and one-click logging channels (max five)",
+    "📝 Applications answered in DMs (up to 30 questions) · ⚖️ ban appeals · 🎙️ voice controls on the dashboard",
+    "🩺 Setup health check, punishment presets, ER:LC auto shifts, mod-call alerts and a weekly report",
+    "🛠️ Security audit: masked keys, scoped .env key, escalation guards; quieter, accurate ER:LC error reporting",
     "🆓 Still 100% free: no premium tiers, no paid unlocks",
 ]

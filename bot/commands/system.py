@@ -174,8 +174,12 @@ class SystemCog(commands.Cog):
     async def help(self, interaction: discord.Interaction):
         from bot import embeds as E
         from bot.commands.hive_info import HelpView, help_embed
+        from security.permissions import Actor
         look = await E.look_for(self.bot, interaction.guild_id)
-        await reply(interaction, embed=help_embed("home", look), view=HelpView(look))
+        perms = None
+        if interaction.guild_id and isinstance(interaction.user, discord.Member):
+            perms = await self.bot.permissions.all_for(interaction.guild_id, Actor.from_member(interaction.user))
+        await reply(interaction, embed=help_embed(self.bot, "home", look, perms=perms), view=HelpView(self.bot, look, perms))
 
 
 async def setup(bot: "DispatchBot"):

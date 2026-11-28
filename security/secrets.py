@@ -1,7 +1,16 @@
-"""Encrypted credential storage (Fernet / AES-128-CBC + HMAC)."""
+"""Encrypted credential storage.
+
+Values are encrypted at rest with Fernet (AES-128-CBC + HMAC-SHA256: authenticated encryption, so a tampered
+ciphertext is rejected, never decrypted to garbage). The key lives only on the bot's machine (SECRET_KEY in .env or
+data/secret.key, created with owner-only file permissions) and never in the database, a backup or the website.
+
+v6.0 rule: a stored secret is write-only for people. Nothing that reaches a browser, a Discord message or a log may
+contain it; `mask()` is a fixed placeholder and `meta()` only says whether a value exists and when it changed.
+"""
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +37,10 @@ class SecretStore:
         key = Fernet.generate_key()
         key_file.parent.mkdir(parents=True, exist_ok=True)
         key_file.write_bytes(key)
+        try:
+            os.chmod(key_file, 0o600)  # owner-only (no effect on Windows, where the user profile protects it)
+        except OSError:
+            pass
         log.warning(
             "No SECRET_KEY in .env - generated %s. Back this file up: without it stored credentials cannot be decrypted.",
             key_file,
@@ -74,10 +87,18 @@ class SecretStore:
     async def exists(self, guild_id: int, name: str) -> bool:
         return await self.db.fetchone("SELECT 1 FROM secrets WHERE guild_id = ? AND name = ?", (guild_id, name)) is not None
 
+    async def meta(self, guild_id: int, name: str) -> dict:
+        """Safe to show anyone allowed to manage the setting: never includes the value or any part of it."""
+        row = await self.db.fetchone("SELECT updated_by, updated_at FROM secrets WHERE guild_id = ? AND name = ?", (guild_id, name))
+        if row is None:
+            return {"set": False, "masked": None, "updated_at": None, "updated_by": None}
+        return {"set": True, "masked": MASK, "updated_at": row["updated_at"],
+                "updated_by": str(row["updated_by"]) if row["updated_by"] else None}
+
+
+MASK = "••••••••••••••••"
+
 
 def mask(value: Optional[str]) -> str:
-    if not value:
-        return "not set"
-    if len(value) <= 8:
-        return "••••"
-    return f"{value[:3]}••••{value[-3:]}"
+    """A fixed placeholder: no characters of the secret (not even the first or last few) are ever shown."""
+    return MASK if value else "not set"

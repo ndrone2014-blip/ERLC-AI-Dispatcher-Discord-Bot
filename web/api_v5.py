@@ -18,6 +18,8 @@ from .api import ApiError, Ctx, _opt_int, _sid, route
 
 BOLO_NOT_FOUND = "BOLO not found."
 COMMAND_RE = re.compile(r"^:[A-Za-z]{1,20}(\s.*)?$")
+# v6.0: commands that hand out in-game staff powers need the API-configuration permission as well.
+PRIVILEGED_COMMANDS = {"admin", "unadmin", "mod", "unmod", "helper", "unhelper"}
 
 
 class PlatformApi:
@@ -142,8 +144,9 @@ class PlatformApi:
         row = await self.bot.db.fetchone("SELECT * FROM api_sync_state WHERE guild_id = ?", (gid,))
         gs = self.bot.sync.state(gid) if getattr(self.bot, "sync", None) else None
         status = gs.status if gs else ("connected" if row and row["connected"] else "unknown")
-        return {"status": status, "detail": gs.detail if gs else None,
-                "connected": status == "connected" if gs else bool(row and row["connected"]),
+        return {"status": status, "detail": gs.detail if gs else None, "source": gs.source if gs else None,
+                "kind": gs.kind if gs else None,
+                "connected": status in {"connected", "server_empty", "retrying"} if gs else bool(row and row["connected"]),
                 "last_success_at": row["last_success_at"] if row else None, "last_error": row["last_error"] if row else None,
                 "configured": bool(gs and gs.status not in {"not_configured"}) if gs else bool(row)}
 
@@ -204,21 +207,33 @@ class PlatformApi:
 
     @route("POST", "/erlc/command", "erlc.command")
     async def erlc_command(self, ctx: Ctx):
+        """Run one in-game command as Virtual Server Management and report ER:LC's real answer (v6.0).
+
+        Input problems are HTTP 400. Once the request reaches ER:LC the response is HTTP 200 with
+        {"ok": true|false, ...}: ok=false carries an explanation of who refused it and why (never hidden)."""
+        from erlc.errors import explain
         cmd = re.sub(r"[\r\n\t]+", " ", str(ctx.b("command") or "")).strip()
         if not COMMAND_RE.match(cmd) or len(cmd) > 300:
             raise ApiError(400, "Commands start with ':' followed by the command name, e.g. :h Server restart in 5 minutes.")
+        name = cmd[1:].split(" ", 1)[0].lower()
+        if name in PRIVILEGED_COMMANDS and "admin.erlc" not in ctx.perms:
+            raise ApiError(403, f":{name} changes in-game staff powers, so it also needs the “Manage the ER:LC API key” permission.")
         if getattr(self.bot, "sync", None) is None:
             raise ApiError(503, "The ER:LC integration is not running.")
         try:
-            await self.bot.sync.run_command(ctx.guild_id, cmd)
+            out = await self.bot.sync.run_command(ctx.guild_id, cmd)
         except Exception as e:
-            msg = e.friendly() if hasattr(e, "friendly") else str(e)
-            await self.c.log(ctx.guild_id, "erlc_commands", "In-game command failed", fields=[("Command", cmd, False), ("Error", msg, False)],
-                             actor_id=ctx.user_id)
-            raise ApiError(400, f"ER:LC refused the command: {msg}") from e
+            x = explain(e, for_command=True)
+            await self.c.audit.record(ctx.guild_id, ctx.user_id, "erlc.command_failed", None,
+                                      {"command": cmd[:120], "source": x.source, "kind": x.kind, "status": x.status, "code": x.code})
+            await self.c.log(ctx.guild_id, "erlc_commands", "In-game command failed",
+                             fields=[("Command", cmd, False), ("Refused by", x.as_dict()["source_label"], True),
+                                     ("Why", x.detail[:500], False)], actor_id=ctx.user_id)
+            return {"ok": False, "command": cmd, "error": x.as_dict(), "at": iso_now()}
         await self.c.audit.record(ctx.guild_id, ctx.user_id, "erlc.command", None, {"command": cmd[:120]})
         await self.c.log(ctx.guild_id, "erlc_commands", "In-game command run", fields=[("Command", cmd, False)], actor_id=ctx.user_id)
-        return {"ok": True, "command": cmd}
+        return {"ok": True, "command": cmd, "message": str(out.get("message") or "Success")[:200],
+                "latency_ms": out.get("_latency_ms"), "elapsed_ms": out.get("_elapsed_ms"), "at": iso_now()}
 
     @route("GET", "/erlc/bans", "erlc.view")
     async def erlc_bans(self, ctx: Ctx):

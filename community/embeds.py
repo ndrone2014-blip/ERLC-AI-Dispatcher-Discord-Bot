@@ -22,6 +22,7 @@ _HEX = re.compile(r"^#?([0-9a-f]{6})$", re.I)
 PLACEHOLDERS = {
     "server": "Server name", "member_count": "Member count", "user": "Member mention", "user_name": "Member username",
     "user_id": "Member ID", "roblox": "Verified Roblox username", "date": "Today's date (UTC)",
+    "rules": "Rules channel (welcome messages)",
 }
 
 PRESETS: dict[str, dict] = {

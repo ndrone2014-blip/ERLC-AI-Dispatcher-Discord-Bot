@@ -379,11 +379,15 @@ async function applicationModal(n) {
   const mo = modal({ title: `Application #${n} — ${a.form_name}`, body, wide: true, actions: [{ label: "Close" }, ...actions] });
 }
 function formBuilder(meta, existing) {
-  const f0 = existing || { name: "", kind: "custom", description: "", enabled: false, cooldown_hours: 24, require_verified: false, questions: [{ label: "", type: "short", required: true, options: [] }], submit_roles: [], reviewer_roles: [] };
+  const f0 = existing || { name: "", kind: "custom", description: "", enabled: false, cooldown_hours: 24, require_verified: false, answer_mode: "form", block_duplicates: true, questions: [{ label: "", type: "short", required: true, options: [] }], submit_roles: [], reviewer_roles: [] };
+  const MAXQ = 30; // v6.0
   let qs = f0.questions.map((q) => ({ ...q }));
   const top = form([{ key: "name", label: "Form name", max: 60 }, { key: "kind", label: "Type", type: "select", options: meta.kinds },
     { key: "description", label: "Description shown to applicants", type: "textarea" },
     { key: "enabled", label: "Open for applications", type: "check" }, { key: "require_verified", label: "Require Roblox verification", type: "check" },
+    { key: "answer_mode", label: "How applicants answer", type: "select", options: { form: "Form (step-by-step in Discord)", dm: "Discord DMs, one question at a time", both: "Let the applicant choose" },
+      help: "DM applications save progress after every answer and expire after 24 hours without a reply. Applicants need their DMs open." },
+    { key: "block_duplicates", label: "Block a second application while one is open", type: "check" },
     { key: "cooldown_hours", label: "Hours between applications", type: "number", min: 0, max: 720 },
     { key: "approve_role_id", label: "Role given when approved", type: "role" }, { key: "review_channel_id", label: "Post new submissions in", type: "channel" },
     { key: "submit_roles", label: "Only these roles can apply (none selected = everyone)", type: "roles" },
@@ -399,7 +403,8 @@ function formBuilder(meta, existing) {
       h("button", { class: "btn sm", "aria-label": "Move up", disabled: i === 0, onclick: () => { [qs[i - 1], qs[i]] = [qs[i], qs[i - 1]]; drawQ(); } }, "↑"),
       h("button", { class: "btn sm", "aria-label": "Move down", disabled: i === qs.length - 1, onclick: () => { [qs[i + 1], qs[i]] = [qs[i], qs[i + 1]]; drawQ(); } }, "↓"),
       h("button", { class: "btn sm danger", "aria-label": "Remove question", onclick: () => { qs.splice(i, 1); drawQ(); } }, "✕")), opts ? h("div", { style: "margin-top:8px" }, opts) : null);
-  }), h("button", { class: "btn sm", disabled: qs.length >= 25, onclick: () => { qs.push({ label: "", type: "short", required: true, options: [] }); drawQ(); } }, "Add question"));
+  }), h("div", { class: "row" }, h("button", { class: "btn sm", disabled: qs.length >= MAXQ, onclick: () => { qs.push({ label: "", type: "short", required: true, options: [] }); drawQ(); } }, "Add question"),
+    h("small", { class: "muted" }, `${qs.length} of ${MAXQ} questions`)));
   drawQ();
   modal({ title: existing ? `Edit ${existing.name}` : "New application form", wide: true, body: h("div", null, top.el, h("h3", null, "Questions"), qbox),
     actions: [{ label: "Cancel" }, { label: "Save form", primary: true, onClick: async () => {
@@ -431,7 +436,7 @@ page("applications", "Applications", async (el, args) => {
       const preset = sel(Object.fromEntries(meta.presets.map((p) => [p, p])), meta.presets[0]);
       clear(body, can("application.manage") ? h("div", { class: "filters" }, h("button", { class: "btn primary", onclick: () => formBuilder(meta) }, "New form"), preset,
         h("button", { class: "btn", onclick: async () => { await act(() => api("/applications/forms/preset", { method: "POST", body: { preset: preset.value } }), "Form created — it starts closed so you can review it."); draw(); } }, "Create from template")) : null,
-        table([{ label: "Form", render: (f) => h("b", null, f.name) }, { label: "Type", render: (f) => meta.kinds[f.kind] }, { label: "Questions", render: (f) => f.questions.length },
+        table([{ label: "Form", render: (f) => h("b", null, f.name) }, { label: "Type", render: (f) => meta.kinds[f.kind] }, { label: "Questions", render: (f) => f.questions.length }, { label: "Answered", render: (f) => pill({ form: "Form", dm: "In DMs", both: "Form or DMs" }[f.answer_mode || "form"], f.answer_mode === "dm" ? "info" : "off") },
           { label: "Open", render: (f) => yes(f.enabled, "Open", "Closed") }, { label: "", cls: "actions", render: (f) => can("application.manage") ? h("span", null,
             h("button", { class: "btn sm", onclick: () => formBuilder(meta, f) }, "Edit"), " ",
             h("button", { class: "btn sm", onclick: async () => { await act(() => api(`/applications/forms/${f.id}`, { method: "PUT", body: { ...f, enabled: !f.enabled } }), f.enabled ? "Form closed." : "Form opened."); draw(); } }, f.enabled ? "Close" : "Open"), " ",

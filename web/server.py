@@ -69,6 +69,9 @@ class DashboardServer:
         self.api_limiter = RateLimiter(max_calls=240, per_seconds=60)
         self.auth_limiter = RateLimiter(max_calls=12, per_seconds=60)
         self.write_limiter = RateLimiter(max_calls=60, per_seconds=60)
+        # v6.0: guessing join codes or spamming appeals is throttled per account and per IP.
+        self.join_limiter = RateLimiter(max_calls=6, per_seconds=300)
+        self.appeal_limiter = RateLimiter(max_calls=5, per_seconds=3600)
         self._member_cache: dict[tuple[int, int], tuple[float, object]] = {}
         self._streams: dict[int, set[asyncio.Queue]] = {}
         self._denied_logged: dict[tuple[int, int], float] = {}
@@ -100,6 +103,10 @@ class DashboardServer:
         r.add_post("/api/me/logout-all", self._logout_all)
         r.add_get("/api/me/sessions", self._my_sessions)
         r.add_get("/api/g/{gid}/events", self._events)
+        # v6.0: not tied to one server in the URL (the code / the appeal decides which server it is for)
+        r.add_post("/api/join", self._join)
+        r.add_get("/api/appeals/{gid}", self._appeal_info)
+        r.add_post("/api/appeals/{gid}", self._appeal_submit)
         r.add_route("*", "/api/g/{gid}/{path:.*}", self._api)
         r.add_static("/static/", STATIC, show_index=False)
         self.runner = web.AppRunner(app, access_log=None)
@@ -342,7 +349,8 @@ class DashboardServer:
         if m is None:
             raise ApiError(403, "You are not a member of that server.")
         perms = await self.bot.permissions.all_for(guild_id, Actor.from_member(m))
-        if "dashboard.view" not in perms:
+        # v6.0: either surface opens the door; Api.dispatch then keeps Moderator-Panel-only staff inside /mp/ routes.
+        if "dashboard.view" not in perms and "modpanel.view" not in perms:
             await self._log_denied(guild_id, sess)
             raise ApiError(403, "Your roles don't give you access to this server's dashboard. Ask an administrator.")
         return m, perms
@@ -367,10 +375,11 @@ class DashboardServer:
             if m is None:
                 continue
             perms = await self.bot.permissions.all_for(g.id, Actor.from_member(m))
-            guilds.append({"id": str(g.id), "name": g.name, "icon": g.icon.url if g.icon else None, "can_open": "dashboard.view" in perms})
+            guilds.append({"id": str(g.id), "name": g.name, "icon": g.icon.url if g.icon else None, "can_open": "dashboard.view" in perms,
+                           "can_mod": "modpanel.view" in perms})
         return _json({"signed_in": True, "csrf": sess["csrf"], "version": VERSION,
                       "user": {"id": str(sess["user_id"]), "name": sess["username"], "avatar": sess["avatar_url"]},
-                      "guilds": sorted(guilds, key=lambda g: (not g["can_open"], g["name"].lower()))})
+                      "guilds": sorted(guilds, key=lambda g: (not (g["can_open"] or g["can_mod"]), g["name"].lower()))})
 
     async def _api(self, request: web.Request) -> web.StreamResponse:
         write = request.method not in {"GET", "HEAD"}
@@ -388,8 +397,12 @@ class DashboardServer:
                 raise ApiError(400, "The request body must be JSON.") from None
             if not isinstance(body, dict):
                 raise ApiError(400, "The request body must be a JSON object.")
-        ctx = Ctx(guild_id=gid, user_id=int(sess["user_id"]), perms=perms, role_ids={r.id for r in getattr(member, "roles", [])},
-                  query=dict(request.query), body=body, username=getattr(member, "display_name", None) or sess["username"] or "")
+        uid = int(sess["user_id"])
+        guild_owner = getattr(getattr(member, "guild", None), "owner_id", None) == uid
+        is_owner = guild_owner or uid in await self.bot.permissions.co_owners(gid)
+        ctx = Ctx(guild_id=gid, user_id=uid, perms=perms, role_ids={r.id for r in getattr(member, "roles", [])},
+                  query=dict(request.query), body=body, username=getattr(member, "display_name", None) or sess["username"] or "",
+                  is_owner=is_owner, is_guild_owner=guild_owner)
         result = await self.api.dispatch(request.method, "/" + request.match_info["path"].strip("/"), ctx)
         if write and request.method != "GET":
             path = request.match_info["path"]
@@ -442,6 +455,45 @@ class DashboardServer:
         finally:
             self._streams.get(gid, set()).discard(q)
         return resp
+
+    # ------------------------------------------------------------------ v6.0 staff join codes & ban appeals
+    async def _join(self, request: web.Request) -> web.Response:
+        sess = await self.require_session(request, write=True)
+        uid = int(sess["user_id"])
+        if self.join_limiter.check("join-user", uid) is not None or self.join_limiter.check("join-ip", self.ip(request)) is not None:
+            raise ApiError(429, "Too many join attempts. Wait a few minutes and try again.")
+        try:
+            body = await request.json()
+        except Exception:
+            raise ApiError(400, "The request body must be JSON.") from None
+        code = str((body or {}).get("code") or "")[:40]
+
+        async def is_member(gid: int) -> bool:
+            g = self.bot.get_guild(gid)
+            return g is not None and await self.member(g, uid) is not None
+
+        res = await self.bot.community.access.redeem(uid, code, is_member=is_member)
+        g = self.bot.get_guild(int(res["guild_id"]))
+        self._member_cache.pop((int(res["guild_id"]), uid), None)
+        return _json({**res, "guild_name": g.name if g else None})
+
+    async def _appeal_info(self, request: web.Request) -> web.Response:
+        sess = await self.require_session(request)
+        gid = int(request.match_info["gid"])
+        return _json(await self.bot.community.appeals.public_info(gid, int(sess["user_id"])))
+
+    async def _appeal_submit(self, request: web.Request) -> web.Response:
+        sess = await self.require_session(request, write=True)
+        uid = int(sess["user_id"])
+        if self.appeal_limiter.check("appeal", uid) is not None:
+            raise ApiError(429, "You've sent several appeals recently. Wait an hour and try again.")
+        gid = int(request.match_info["gid"])
+        try:
+            body = await request.json()
+        except Exception:
+            raise ApiError(400, "The request body must be JSON.") from None
+        res = await self.bot.community.appeals.submit(gid, uid, sess.get("username") or "", (body or {}).get("answers") or {})
+        return _json(res)
 
     # ------------------------------------------------------------------ Roblox OAuth (verification)
     def _roblox_redirect(self) -> str:

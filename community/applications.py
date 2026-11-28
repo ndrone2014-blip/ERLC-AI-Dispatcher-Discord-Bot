@@ -18,6 +18,8 @@ FORM_KINDS = {"staff": "Staff", "police": "Police Department", "sheriff": "Sheri
 STATUSES = {"submitted": "Submitted", "under_review": "Under Review", "awaiting_response": "Awaiting Response",
             "approved": "Approved", "denied": "Denied", "archived": "Archived"}
 OPEN_STATUSES = ("submitted", "under_review", "awaiting_response")
+MAX_QUESTIONS = 30  # v6.0 (was 25)
+ANSWER_MODES = {"form": "Form (wizard in Discord / dashboard)", "dm": "Discord DMs, one question at a time", "both": "Let the applicant choose"}
 DEFAULTS = {"dm_results": True, "archive_after_days": 0}
 
 _Q = lambda label, type="short", required=True, options=None: {"label": label, "type": type, "required": required,  # noqa: E731
@@ -57,8 +59,8 @@ PRESETS: dict[str, dict] = {
 def validate_questions(questions: Any) -> list[dict]:
     if not isinstance(questions, list) or not questions:
         raise ValidationError("A form needs at least one question.")
-    if len(questions) > 25:
-        raise ValidationError("A form can have at most 25 questions.")
+    if len(questions) > MAX_QUESTIONS:
+        raise ValidationError(f"A form can have at most {MAX_QUESTIONS} questions.")
     out = []
     for i, q in enumerate(questions, 1):
         q = q or {}
@@ -130,6 +132,8 @@ class ApplicationService:
         d["reviewer_roles"] = [str(x) for x in loads(d["reviewer_roles"], [])]
         for k in ("approve_role_id", "review_channel_id"):
             d[k] = str(d[k]) if d.get(k) else None
+        d["answer_mode"] = d.get("answer_mode") or "form"
+        d["block_duplicates"] = bool(d.get("block_duplicates", 1))
         return d
 
     async def forms(self, guild_id: int, *, enabled_only: bool = False) -> list[dict]:
@@ -158,18 +162,27 @@ class ApplicationService:
         values = (name, kind, clean_text(data.get("description"), 500) or None, dumps(questions), int(bool(data.get("enabled", True))),
                   ids("submit_roles"), ids("reviewer_roles"), opt("approve_role_id"), opt("review_channel_id"),
                   max(0, min(720, int(data.get("cooldown_hours", 24) or 0))), int(bool(data.get("require_verified"))))
+        current = await self.form(guild_id, form_id) if form_id else None
+        if form_id and not current:
+            raise ServiceError("Form not found.")
+        # Fields a caller doesn't send keep their current value (older dashboards / slash commands don't know them).
+        mode = str(data.get("answer_mode") or (current or {}).get("answer_mode") or "form")
+        if mode not in ANSWER_MODES:
+            raise ValidationError("Choose how applicants answer: form, dm or both.")
+        block = int(bool(data["block_duplicates"])) if "block_duplicates" in data else int((current or {}).get("block_duplicates", True))
         if form_id:
-            if not await self.form(guild_id, form_id):
-                raise ServiceError("Form not found.")
             await self.db.execute(
                 "UPDATE application_forms SET name = ?, kind = ?, description = ?, questions = ?, enabled = ?, submit_roles = ?, "
                 "reviewer_roles = ?, approve_role_id = ?, review_channel_id = ?, cooldown_hours = ?, require_verified = ?, updated_at = ? "
                 "WHERE id = ? AND guild_id = ?", (*values, iso_now(), int(form_id), guild_id))
             fid = int(form_id)
+            await self.db.execute("UPDATE application_forms SET answer_mode = ?, block_duplicates = ? WHERE id = ? AND guild_id = ?",
+                                  (mode, block, fid, guild_id))
         else:
             fid = await self.db.execute(
                 "INSERT INTO application_forms(name, kind, description, questions, enabled, submit_roles, reviewer_roles, approve_role_id, "
                 "review_channel_id, cooldown_hours, require_verified, guild_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (*values, guild_id))
+            await self.db.execute("UPDATE application_forms SET answer_mode = ?, block_duplicates = ? WHERE id = ?", (mode, block, fid))
         await self.p.audit.record(guild_id, actor_id, "application.form_save", name)
         return await self.form(guild_id, fid)
 
@@ -197,7 +210,7 @@ class ApplicationService:
             return "You don't have a role that can submit this application."
         if form.get("require_verified") and not await self.p.verification.get_link(guild_id, user_id):
             return "Verify your Roblox account first with `/verify`."
-        open_app = await self.db.fetchone(
+        open_app = form.get("block_duplicates", True) and await self.db.fetchone(
             f"SELECT number FROM applications WHERE guild_id = ? AND form_id = ? AND user_id = ? AND status IN {OPEN_STATUSES}",
             (guild_id, form["id"], int(user_id)))
         if open_app:
@@ -209,7 +222,8 @@ class ApplicationService:
                 return f"You can apply to this form once every {form['cooldown_hours']} hour(s)."
         return None
 
-    async def submit(self, guild_id: int, form_id: int, user_id: int, answers: dict[str, Any], role_ids: set[int]) -> dict:
+    async def submit(self, guild_id: int, form_id: int, user_id: int, answers: dict[str, Any], role_ids: set[int],
+                     method: str = "form") -> dict:
         form = await self.form(guild_id, form_id)
         if not form:
             raise ServiceError("Form not found.")
@@ -218,10 +232,12 @@ class ApplicationService:
             raise ServiceError(problem)
         clean = validate_answers(form["questions"], answers)
         number = await self.db.next_number(guild_id, "application")
-        aid = await self.db.execute("INSERT INTO applications(guild_id, number, form_id, form_name, user_id, answers) VALUES (?, ?, ?, ?, ?, ?)",
-                                    (guild_id, number, form["id"], form["name"], int(user_id), dumps(clean)))
+        aid = await self.db.execute("INSERT INTO applications(guild_id, number, form_id, form_name, user_id, answers, method) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    (guild_id, number, form["id"], form["name"], int(user_id), dumps(clean),
+                                     method if method in {"form", "dm", "dashboard"} else "form"))
         await self.p.log(guild_id, "applications", f"Application #{number} Submitted",
-                         fields=[("Form", form["name"], True), ("Applicant", f"<@{user_id}>", True)], actor_id=int(user_id), colour=0x8957E5)
+                         fields=[("Form", form["name"], True), ("Applicant", f"<@{user_id}>", True),
+                                 ("Answered", "In DMs" if method == "dm" else "Form", True)], actor_id=int(user_id), colour=0x8957E5)
         await self.p.notifications.create(guild_id, "application", f"New application: {form['name']}",
                                           body=f"Application #{number} from <@{user_id}> is waiting for review.",
                                           link=f"#/applications/{number}", permission="application.review")

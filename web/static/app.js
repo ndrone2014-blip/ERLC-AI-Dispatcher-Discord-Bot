@@ -1,4 +1,7 @@
-/* Hive Dispatch | ER:LC — web dashboard core (v5.0, no build step, no dependencies).
+/* Hive Dispatch | ER:LC — web dashboard core (v6.0, no build step, no dependencies).
+ *
+ * v6.0: two surfaces share this core — the main Dashboard (#/g/<id>/...) and the Moderator Panel (#/g/<id>/mp/...).
+ * Staff with Moderator Panel access but no dashboard access only ever load the panel; the server enforces the same split.
  *
  * Security: server data is always inserted as text (textContent / text nodes), never as HTML, so names, reasons
  * and messages typed by members can't inject markup. Only the static icon strings below are parsed as SVG.
@@ -111,6 +114,19 @@ const ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   coffee: '<path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 11h1.5a2.5 2.5 0 0 1 0 5H17M8 3v3M12 3v3"/>',
   palette: '<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.6-.7 1.6-1.5 0-1.2-1-1.6-1-2.6 0-.8.6-1.4 1.5-1.4H17a4 4 0 0 0 4-4c0-4.7-4-8.5-9-8.5z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>',
+  // v6.0
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  micOff: '<path d="M15 9.5V6a3 3 0 0 0-5.7-1.3M9 9v2a3 3 0 0 0 4.5 2.6M5 11a7 7 0 0 0 11.3 5.5M19 11a7 7 0 0 1-.6 2.8M12 18v3M3 3l18 18"/>',
+  headphones: '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/>',
+  headphonesOff: '<path d="M4 15v-3a8 8 0 0 1 12.5-6.6M20 12v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><path d="M17 17v1.5A1.5 1.5 0 0 0 18.5 20h1M3 3l18 18"/>',
+  door: '<path d="M6 21V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17"/><path d="M3 21h18M14 12h.01"/>',
+  scale: '<path d="M12 3v18M7 21h10M5 7h14"/><path d="m5 7-3 7a3 3 0 0 0 6 0zM19 7l-3 7a3 3 0 0 0 6 0z"/>',
+  pulse: '<path d="M3 12h3l2-5 4 10 2-5h7"/><path d="M12 21s-8-4.5-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 1-.2 2-.5 2.8"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  hash: '<path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
+  swap: '<path d="M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7"/>',
+  wand: '<path d="m15 4 1.5 1.5M19 8l1.5 1.5M17 2v2M21 6h-2M3 21l11-11 2 2L5 23z"/>',
 };
 function icon(name, cls = "") {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -128,11 +144,18 @@ const NAV_ICONS = {
   "logs/settings": "sliders", embeds: "palette", welcome: "message", commands: "command", "bot/appearance": "palette", ai: "sparkles",
   "ai/personality": "bot", "ai/usage": "chart", settings: "sliders", "settings/permissions": "key", "settings/notifications": "bell",
   "settings/integrations": "layers", "settings/security": "shield",
+  // v6.0
+  health: "pulse", updates: "sparkles", "erlc/automation": "zap", "moderation/presets": "list", "moderation/appeals": "scale", mp: "shield",
+  discord: "hash", voice: "mic", "settings/access": "lock", "reports/weekly": "calendar",
+  "mp/moderate": "gavel", "mp/lookup": "search", "mp/cases": "message", "mp/records": "gavel", "mp/active": "ban", "mp/logs": "logs",
+  "mp/reports": "alert", "mp/appeals": "scale", "mp/live": "server", "mp/staff": "users", "mp/shift": "clock",
 };
 
 // ============================================================================ state & API
 const S = { me: null, gid: null, meta: null, perms: new Set(), refresh: null, es: null, poll: null, path: "", key: "", critical: 0,
-            inflight: new Map(), sessionLost: false, prefs: null };
+            inflight: new Map(), sessionLost: false, prefs: null, mode: "dash" };
+/** Pages outside one server (v6.0): staff join codes and ban appeals. */
+const PUBLIC_PAGES = {};
 const can = (p) => S.perms.has(p);
 const canAny = (...p) => p.some(can);
 
@@ -522,7 +545,7 @@ async function boot() {
 }
 function gate(...kids) {
   return h("main", { class: "gate" }, h("div", { class: "gate-glow", "aria-hidden": "true" }), h("div", { class: "gate-box" },
-    h("img", { class: "gate-banner", src: "/static/brand/banner.png?v=5.0.1b", alt: "Hive Dispatch | ER:LC" }), kids));
+    h("img", { class: "gate-banner", src: "/static/brand/banner.png?v=6.0.0", alt: "Hive Dispatch | ER:LC" }), kids));
 }
 function renderLogin(app) {
   clear(app, gate(h("h1", null, "Sign in to your command center"),
@@ -533,16 +556,26 @@ function renderLogin(app) {
 }
 function renderPicker(app) {
   disconnect();
+  document.body.classList.remove("mode-mp");
   $("#lightbar").classList.remove("alert");
-  const open = S.me.guilds.filter((g) => g.can_open), closed = S.me.guilds.filter((g) => !g.can_open);
+  const reach = (g) => g.can_open || g.can_mod;
+  const open = S.me.guilds.filter(reach), closed = S.me.guilds.filter((g) => !reach(g));
+  const gi = (g) => g.icon ? h("img", { src: g.icon, alt: "" }) : h("span", { class: "gi" }, initials(g.name));
   clear(app, gate(h("h1", null, `Welcome, ${S.me.user.name}`),
-    h("p", { class: "muted" }, open.length ? "Choose a server to manage." : "None of your servers have given your roles dashboard access yet."),
+    h("p", { class: "muted" }, open.length ? "Choose a server to manage." : "None of your servers have given you dashboard or Moderator Panel access yet."),
     h("div", { class: "guilds" },
-      open.map((g) => h("a", { href: `#/g/${g.id}/dashboard` }, g.icon ? h("img", { src: g.icon, alt: "" }) : h("span", { class: "gi" }, initials(g.name)), h("b", null, g.name), icon("chevronRight"))),
-      closed.map((g) => h("div", { class: "off", title: "Your roles don't include dashboard access here" }, g.icon ? h("img", { src: g.icon, alt: "" }) : h("span", { class: "gi" }, initials(g.name)), h("span", null, g.name, h("small", null, "No access"))))),
-    h("button", { class: "btn ghost sm", onclick: logout }, icon("logout"), "Sign out")));
+      open.map((g) => h("div", { class: "guild-row" },
+        h("a", { class: "guild-main", href: `#/g/${g.id}/${g.can_open ? "dashboard" : "mp"}` }, gi(g), h("b", null, g.name), icon("chevronRight")),
+        g.can_open && g.can_mod ? h("a", { class: "guild-alt", href: `#/g/${g.id}/mp`, title: "Open the Moderator Panel" }, icon("shield"), "Mod Panel") : null,
+        !g.can_open && g.can_mod ? h("span", { class: "guild-tag" }, "Moderator Panel") : null)),
+      closed.map((g) => h("div", { class: "off", title: "Your roles don't include dashboard access here" }, gi(g), h("span", null, g.name, h("small", null, "No access"))))),
+    h("div", { class: "row wrap", style: "justify-content:center;gap:8px" },
+      h("a", { class: "btn sm", href: "#/join" }, icon("door"), "I have a staff join code"),
+      h("button", { class: "btn ghost sm", onclick: logout }, icon("logout"), "Sign out"))));
 }
 async function route() {
+  const pub = location.hash.match(/^#\/(join|appeal)(?:\/(\d+))?\/?$/);
+  if (pub && PUBLIC_PAGES[pub[1]]) { S.gid = null; S.meta = null; disconnect(); return PUBLIC_PAGES[pub[1]]($("#app"), pub[2]); }
   const m = location.hash.match(/^#\/g\/(\d+)\/?(.*)$/);
   if (!m) {
     // Short links from notifications ("#/bolos/3") open in the current server.
@@ -552,24 +585,38 @@ async function route() {
     return renderPicker($("#app"));
   }
   const [, gid, rest] = m;
-  if (gid !== S.gid || !S.meta) {
-    S.gid = gid; S.meta = null;
+  const g = S.me.guilds.find((x) => x.id === gid);
+  // Moderator-Panel-only staff never load the dashboard shell (the server would refuse it anyway).
+  if (g && !g.can_open && g.can_mod && !(rest || "").startsWith("mp")) { location.replace(`#/g/${gid}/mp`); return; }
+  const mode = (rest || "").split("/")[0] === "mp" ? "mp" : "dash";
+  if (gid !== S.gid || !S.meta || mode !== S.mode) {
+    S.gid = gid; S.meta = null; S.mode = mode;
     clear($("#app"), h("div", { class: "boot" }, h("img", { src: "/static/brand/mark-192.png", alt: "" }), h("span", { class: "spinner" })));
-    try { S.meta = await api("/meta"); }
-    catch (e) { S.gid = null; return clear($("#app"), gate(errorBox(e), h("a", { class: "btn", href: "#/" }, "Back to your servers"))); }
+    try { S.meta = await api(mode === "mp" ? "/mp/meta" : "/meta"); }
+    catch (e) {
+      S.gid = null; S.meta = null;
+      if (mode === "dash" && /Moderator Panel/.test(e.message)) { location.replace(`#/g/${gid}/mp`); return; }
+      return clear($("#app"), gate(errorBox(e), h("a", { class: "btn", href: "#/" }, "Back to your servers")));
+    }
     S.perms = new Set(S.meta.permissions);
-    S.prefs = await api("/prefs").catch(() => ({}));
+    S.prefs = mode === "mp" ? {} : await api("/prefs").catch(() => ({}));
     renderShell();
     connect();
-    maybeOnboard();
+    if (mode === "dash") maybeOnboard();
   }
-  renderPage(rest || "dashboard");
+  renderPage(rest || (mode === "mp" ? "mp" : "dashboard"));
 }
 function renderShell() {
+  const mp = S.mode === "mp";
+  document.body.classList.toggle("mode-mp", mp);
+  const home = mp ? "mp" : "dashboard";
   const nav = h("nav", { class: "nav", "aria-label": "Sections" });
   const closedGroups = new Set(store.get("pd-nav-closed", []));
+  const TONE = { Overview: "blue", "ER:LC": "cyan", Moderation: "amber", BOLOs: "red", Staff: "green", Dispatch: "red", Discord: "violet",
+                 Community: "pink", Automation: "honey", Logging: "slate", Bot: "violet", "AI system": "violet", Settings: "slate",
+                 "Moderator Panel": "honey", Records: "amber", Queues: "red", Server: "cyan" };
   for (const g of S.meta.nav) {
-    const grp = h("div", { class: "nav-group" + (closedGroups.has(g.group) ? " closed" : "") });
+    const grp = h("div", { class: "nav-group" + (closedGroups.has(g.group) ? " closed" : ""), dataset: { tone: TONE[g.group] || "blue" } });
     grp.append(h("button", { type: "button", class: "nav-head", "aria-expanded": closedGroups.has(g.group) ? "false" : "true", onclick: (e) => {
       grp.classList.toggle("closed");
       e.currentTarget.setAttribute("aria-expanded", grp.classList.contains("closed") ? "false" : "true");
@@ -578,13 +625,15 @@ function renderShell() {
     h("ul", null, g.items.map((i) => h("li", null, h("a", { href: `#/g/${S.gid}/${i.path}`, dataset: { path: i.path } }, icon(NAV_ICONS[i.path] || "dots"), h("span", null, i.label), h("span", { class: "nav-badge hidden", dataset: { badge: i.path } }))))));
     nav.append(grp);
   }
-  const guildSel = h("select", { "aria-label": "Server", onchange: (e) => { location.hash = `#/g/${e.target.value}/dashboard`; } },
-    S.me.guilds.filter((g) => g.can_open).map((g) => h("option", { value: g.id, selected: g.id === S.gid }, g.name)));
-  const bell = h("button", { class: "icon-btn bell", "aria-label": "Notifications", onclick: () => openNotifications() }, icon("bell"), h("span", { class: "count hidden", id: "bell-count" }));
+  const guildSel = h("select", { "aria-label": "Server", onchange: (e) => { location.hash = `#/g/${e.target.value}/${home}`; } },
+    S.me.guilds.filter((g) => (mp ? g.can_mod : g.can_open)).map((g) => h("option", { value: g.id, selected: g.id === S.gid }, g.name)));
+  const bell = mp ? null : h("button", { class: "icon-btn bell", "aria-label": "Notifications", onclick: () => openNotifications() }, icon("bell"), h("span", { class: "count hidden", id: "bell-count" }));
+  const switcher = mp ? (S.meta.has_dashboard ? h("a", { class: "btn sm surface-switch", href: `#/g/${S.gid}/dashboard` }, icon("swap"), "Dashboard") : null)
+    : (can("modpanel.view") ? h("a", { class: "btn sm surface-switch", href: `#/g/${S.gid}/mp` }, icon("shield"), "Moderator Panel") : null);
   clear($("#app"), h("div", { class: "shell" },
     h("aside", { class: "side", "aria-label": "Main menu" },
-      h("a", { class: "side-head", href: `#/g/${S.gid}/dashboard` }, h("img", { class: "brand-mark", src: "/static/brand/mark-192.png", alt: "" }),
-        h("div", { class: "brand-name" }, h("b", null, "HIVE DISPATCH"), h("span", null, "ER:LC COMMAND CENTER"))),
+      h("a", { class: "side-head", href: `#/g/${S.gid}/${home}` }, h("img", { class: "brand-mark", src: "/static/brand/mark-192.png", alt: "" }),
+        h("div", { class: "brand-name" }, h("b", null, "HIVE DISPATCH"), h("span", null, mp ? "MODERATOR PANEL" : "ER:LC COMMAND CENTER"))),
       h("div", { class: "side-guild" }, S.meta.guild.icon ? h("img", { src: S.meta.guild.icon, alt: "" }) : h("span", { class: "gi" }, initials(S.meta.guild.name)), guildSel, icon("chevronDown", "caret")),
       nav,
       h("div", { class: "side-foot" }, avatar(S.me.user.name, S.me.user.avatar, "sm"),
@@ -595,14 +644,16 @@ function renderShell() {
       h("header", { class: "top" },
         h("button", { class: "icon-btn burger", "aria-label": "Open menu", onclick: () => document.body.classList.toggle("nav-open") }, icon("menu")),
         h("div", { class: "crumbs", id: "crumbs" }),
-        h("button", { class: "top-search", onclick: () => openPalette(), "aria-label": "Search and commands" }, icon("search"), h("span", null, "Search players, members, cases…"), h("kbd", null, navigator.platform.includes("Mac") ? "⌘K" : "Ctrl K")),
+        mp ? h("span", { class: "mp-badge" }, icon("shield"), "Moderator Panel")
+          : h("button", { class: "top-search", onclick: () => openPalette(), "aria-label": "Search and commands" }, icon("search"), h("span", null, "Search players, members, cases…"), h("kbd", null, navigator.platform.includes("Mac") ? "⌘K" : "Ctrl K")),
         h("span", { class: "grow" }),
+        switcher,
         h("span", { class: "live-ind", id: "live-ind", title: "Live updates" }, dot("off"), h("span", null, "Connecting")),
-        can("assistant.use") ? tip(h("button", { class: "icon-btn", "aria-label": "Ask Hive", onclick: openAssistant }, icon("sparkles")), "Ask Hive") : null,
+        !mp && can("assistant.use") ? tip(h("button", { class: "icon-btn", "aria-label": "Ask Hive", onclick: openAssistant }, icon("sparkles")), "Ask Hive") : null,
         bell),
       h("main", { class: "content", id: "content", tabindex: "-1" }))));
   document.addEventListener("click", (e) => { if (document.body.classList.contains("nav-open") && e.target.closest(".nav a")) document.body.classList.remove("nav-open"); });
-  refreshBell();
+  if (!mp) refreshBell();
 }
 function resolvePage(path) {
   const parts = path.split("/").filter(Boolean);
@@ -618,11 +669,11 @@ async function renderPage(path) {
   S.refresh = null; S.path = path; S.key = key;
   const navKey = key && !navPaths().has(key) ? (S.meta.nav.flatMap((g) => g.items.map((i) => i.path)).find((p) => key.startsWith(p + "/")) || key) : key;
   for (const a of $$(".nav a")) { const on = a.dataset.path === navKey; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
-  if (!key) return clear(el, emptyState("Page not found", "Pick a section from the menu.", h("a", { class: "btn", href: `#/g/${S.gid}/dashboard` }, "Go to dashboard"), "search"));
+  if (!key) return clear(el, emptyState("Page not found", "Pick a section from the menu.", h("a", { class: "btn", href: `#/g/${S.gid}/${S.mode === "mp" ? "mp" : "dashboard"}` }, "Go to the start page"), "search"));
   const p = PAGES[key];
   const grp = S.meta.nav.find((g) => g.items.some((i) => i.path === navKey));
   clear($("#crumbs"), grp ? h("span", { class: "muted" }, grp.group) : null, grp ? icon("chevronRight") : null, h("b", null, p.title));
-  document.title = `${p.title} · ${S.meta.guild.name} — Hive Dispatch`;
+  document.title = `${p.title} · ${S.meta.guild.name} — Hive Dispatch${S.mode === "mp" ? " Moderator Panel" : ""}`;
   remember(key, p.title);
   clear(el, skeleton());
   window.scrollTo(0, 0);
@@ -662,7 +713,7 @@ function head(title, desc, ...actions) {
   return h("div", { class: "page-head" }, h("div", { class: "grow" }, h("h1", null, title), desc ? h("p", null, desc) : null), h("div", { class: "page-actions" }, actions));
 }
 function remember(path, title) {
-  if (path === "dashboard") return;
+  if (path === "dashboard" || S.mode === "mp") return;
   const key = `pd-recent-${S.gid}`;
   const list = store.get(key, []).filter((r) => r.path !== path);
   list.unshift({ path, title });
@@ -688,6 +739,8 @@ const TOPICS = [
   [/^(staff|shifts)/, /^(shift|staff)/],
   [/^(dispatch|units|incidents)/, /^(incident|assignment|unit|backup|bolo)/],
   [/^members/, /^(member|verification)/], [/^verification/, /^verification/], [/^applications/, /^application/], [/^sessions/, /^session/],
+  // v6.0
+  [/^mp\/(live)/, /^(erlc\.(players|status|record)|bolo)/], [/^mp/, /^(mod\.|erlc\.record|report|appeal|shift)/], [/^voice/, /^voice/],
 ];
 let pendingRefresh = false;
 const runRefresh = debounce(() => {
@@ -736,7 +789,7 @@ function startPolling() {
 }
 function disconnect() { if (S.es) { S.es.close(); S.es = null; } if (S.poll) { clearInterval(S.poll); S.poll = null; } }
 async function updateLightbar() {
-  if (!can("incident.view")) return;
+  if (S.mode === "mp" || !can("incident.view")) return;
   try {
     const d = await api("/dispatch");
     S.critical = d.incidents.filter((i) => i.effective_priority === "critical").length;
@@ -747,6 +800,7 @@ async function updateLightbar() {
 
 // ---------------------------------------------------------------------------- notifications center
 async function refreshBell() {
+  if (S.mode === "mp") return;
   try {
     const d = await api("/notifications?unread=1");
     const c = $("#bell-count");
@@ -844,7 +898,7 @@ function openPalette() {
   setTimeout(() => inp.focus(), 20);
 }
 document.addEventListener("keydown", (e) => {
-  if (!S.meta) return;
+  if (!S.meta || S.mode === "mp") return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
   else if (e.key === "/" && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) && !$(".modal-back")) { e.preventDefault(); openPalette(); }
 });
@@ -893,4 +947,10 @@ function showReply(out, r) {
 function openAssistant() { modal({ title: "Ask Hive", body: assistantBox() }); }
 
 window.addEventListener("hashchange", () => { if (S.me?.signed_in) route(); });
-document.documentElement.dataset.theme = "dark"; // v5.0: dark mode only
+document.documentElement.dataset.theme = "dark"; // dark mode only
+
+/** Copy text to the clipboard with a visible fallback (v6.0: join codes, appeal links). */
+async function copyText(text, done = "Copied.") {
+  try { await navigator.clipboard.writeText(text); toast(done); }
+  catch { prompt("Copy this:", text); }
+}

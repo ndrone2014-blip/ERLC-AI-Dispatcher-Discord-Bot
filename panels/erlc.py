@@ -25,7 +25,8 @@ LIMITATIONS = (
 async def build(bot: "DispatchBot", guild_id: int):
     sync = bot.sync.state(guild_id)
     st = await bot.db.fetchone("SELECT * FROM api_sync_state WHERE guild_id = ?", (guild_id,))
-    has_key = await bot.secrets.exists(guild_id, SERVER_KEY_NAME) or bool(bot.settings.erlc_server_key)
+    has_key = await bot.secrets.exists(guild_id, SERVER_KEY_NAME) or (bool(bot.settings.erlc_server_key)
+                                                                     and bot.settings.erlc_server_key_guild_id == guild_id)
     monitoring = await bot.db.get_config(guild_id, "erlc_monitoring_enabled", True)
     e = discord.Embed(title="🎮 ER:LC Integration", colour=BRAND)
     e.add_field(name="API status", value=f"{status_dot(sync.status == 'connected')} {sync.status}" +

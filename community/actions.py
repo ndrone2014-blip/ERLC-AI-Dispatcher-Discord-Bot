@@ -61,6 +61,24 @@ class DiscordActions:
     def guild_info(self, guild_id: int) -> Optional[dict]:
         return None
 
+    # ---- v6.0 ----------------------------------------------------------------------------------------------------
+    def guild_health(self, guild_id: int) -> Optional[dict]:
+        """The bot's own permissions, role position, roles and channels: {permissions:{name:bool}, top_role_position,
+        role_count, roles:[{id,name,assignable,managed}], text_channels:[{id,name}], voice_channels:[...]}."""
+        return None
+
+    def guilds(self) -> list[dict]:
+        """Every server the bot is in: [{id, name, owner_id}]."""
+        return []
+
+    async def ban_entry(self, guild_id: int, user_id: int) -> Optional[dict]:
+        """{"reason": ...} when the user is banned from the server, None when not (or unknown)."""
+        return None
+
+    async def create_log_channels(self, guild_id: int, specs: list[dict], viewer_role_ids: list[int]) -> tuple[list[dict], Optional[str]]:
+        """Create (or reuse by name) private text channels. specs: [{key, name, topic}]. Returns ([{key, id, name, created}], error)."""
+        return [], "Discord is not connected."
+
 
 class RecordingActions(DiscordActions):
     """Test double: records every call and succeeds (or fails for listed method names)."""
@@ -124,3 +142,38 @@ class RecordingActions(DiscordActions):
 
     def member(self, guild_id, user_id):
         return self.members.get(user_id)
+
+    # v6.0 test doubles
+    health: Optional[dict] = None
+    banned: Optional[dict] = None
+    guild_list: Optional[list] = None
+    existing_channels: Optional[dict] = None
+
+    def guild_info(self, guild_id):
+        return {"id": str(guild_id), "name": "Test Guild", "member_count": 10, "icon_url": None, "owner_id": "1"}
+
+    def guild_health(self, guild_id):
+        return self.health
+
+    def guilds(self):
+        return list(self.guild_list or [])
+
+    async def ban_entry(self, guild_id, user_id):
+        self._rec("ban_entry", guild_id, user_id)
+        return (self.banned or {}).get(int(user_id))
+
+    async def create_log_channels(self, guild_id, specs, viewer_role_ids):
+        err = self._rec("create_log_channels", guild_id, [s["name"] for s in specs], list(viewer_role_ids))
+        if err:
+            return [], err
+        existing = self.existing_channels if self.existing_channels is not None else {}
+        out = []
+        for s in specs:
+            if s["name"] in existing:
+                out.append({"key": s["key"], "id": str(existing[s["name"]]), "name": s["name"], "created": False})
+            else:
+                self._next_msg += 1
+                existing[s["name"]] = self._next_msg
+                out.append({"key": s["key"], "id": str(self._next_msg), "name": s["name"], "created": True})
+        self.existing_channels = existing
+        return out, None

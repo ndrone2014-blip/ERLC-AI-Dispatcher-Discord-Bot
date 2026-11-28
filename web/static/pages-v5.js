@@ -191,13 +191,18 @@ page("erlc", "Live server", async (el) => {
   const teamChipsBox = h("div");
   const conn = () => {
     const c = d.connection, live = d.live;
+    const where = can("admin.erlc") ? h("a", { href: `#/g/${S.gid}/settings/integrations` }, "Settings → Integrations → ER:LC API") : "Settings → Integrations (ask a server owner)";
+    if (c.status === "server_empty" && (!live || !live.players?.length)) {
+      return callout(h("span", null, h("b", null, "Your private server is empty. "), "ER:LC only answers API requests while at least one player is in the server, so live data, 911 calls and console commands resume when someone joins. This is not an error."), "info", "server");
+    }
     if (!live || !live.updated_at) {
-      return c.status === "not_configured" ? callout("ER:LC isn't connected yet. Add your private server API key under Settings → General (needs the ER:LC API server pack). Nothing on this page is shown until real data arrives.", "warn")
+      return c.status === "not_configured" ? callout(h("span", null, "ER:LC isn't connected yet. Add your private server API key under ", where, ". Nothing on this page is shown until real data arrives."), "warn")
         : callout(`Waiting for live data from ER:LC${c.detail ? ` — ${c.detail}` : ""}. The bot retries automatically.`, c.status === "error" ? "bad" : "info");
     }
     const parts = [];
     if (live.offline) parts.push(callout("ER:LC reports your private server is offline (no players).", "info", "server"));
-    if (c.status !== "connected") parts.push(callout(`Connection problem: ${c.detail || c.last_error || c.status}. Showing the last data received ${live.age_s}s ago.`, "warn"));
+    const label = { erlc: "ER:LC", network: "connection to ER:LC", hive: "Hive Dispatch" }[c.source] || "";
+    if (!["connected", "server_empty"].includes(c.status)) parts.push(callout(`${c.status === "retrying" ? "Temporary problem" : "Connection problem"}${label ? ` (${label})` : ""}: ${c.detail || c.last_error || c.status}. Showing the last data received ${live.age_s}s ago.`, c.status === "retrying" ? "info" : "warn"));
     if (live.extras_error) parts.push(callout(`ER:LC refused the extra live sections (${live.extras_error}). Players still update; logs and staff lists are retried every 15 minutes.`, "warn"));
     return parts;
   };
@@ -263,19 +268,7 @@ page("erlc", "Live server", async (el) => {
       swap(tabBox, table(cols, r.items, { empty: emptyState("Nothing logged yet", "ER:LC keeps a short recent history.", null, "logs") }));
     } catch (e) { swap(tabBox, errorBox(e)); }
   };
-  const console_ = () => {
-    const inp = h("input", { type: "text", placeholder: ":h Server restart in 5 minutes", maxlength: 300, "aria-label": "In-game command" });
-    const run = async () => {
-      const cmd = inp.value.trim(); if (!cmd) return;
-      if (/^:(kick|ban|unban|kill|jail)\b/i.test(cmd) && !(await confirmDialog("Run this command in-game?", `${cmd}\n\nTip: use the Moderation center so the action is recorded on the player's profile.`, "Run command"))) return;
-      await act(() => api("/erlc/command", { method: "POST", body: { command: cmd } }), "Command sent to your server."); inp.value = "";
-    };
-    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
-    const preset = (label, text) => h("button", { class: "chip", onclick: () => { inp.value = text; inp.focus(); } }, label);
-    return card({ title: "Server console", icon: "terminal", sub: "Runs as Virtual Server Management", body: h("div", null, h("div", { class: "ask mono" }, inp, h("button", { class: "btn primary", onclick: run }, icon("chevronRight"), "Run")),
-      h("div", { class: "chips" }, preset("Hint", ":h "), preset("Message", ":m "), preset("PM player", ":pm "), preset("Weather", ":weather clear"), preset("Time", ":time 12")),
-      h("small", { class: "muted" }, "Every command is written to the audit log. ER:LC may refuse restricted commands.")) });
-  };
+  const console_ = () => consoleCard(d);
   clear(el, head("Live server", d.live?.server ? `${d.live.server} — live from the official ER:LC API.` : "Live players, in-game staff and server logs from the official ER:LC API.",
     can("erlc.moderate") ? h("button", { class: "btn", onclick: () => erlcActionModal() }, icon("gavel"), "Moderate a player") : null,
     can("bolo.manage") ? h("button", { class: "btn", onclick: () => boloCreate() }, icon("eye"), "New BOLO") : null),
@@ -711,3 +704,66 @@ page("staff/leave", "Leave (LOA)", async (el) => {
   await Promise.all([loadMine(), reviewer ? loadReview() : null]);
   S.refresh = async () => { if (reviewer) await loadReview().catch(() => {}); };
 });
+
+// ---------------------------------------------------------------------------- v6.0 server console
+/* Runs commands as Virtual Server Management and shows ER:LC's real answer for each one: accepted, or refused with
+   who refused it (ER:LC, the connection, or Hive Dispatch), why, and what to do. History is kept per server. */
+function consoleCard(d, path = "/erlc/command") {
+  const histKey = `hive-console-history-${S.gid}`, outKey = `hive-console-out-${S.gid}`;
+  let history = store.get(histKey, []), hi = -1, cooldownUntil = 0, timer = null;
+  const saved = (() => { try { return JSON.parse(sessionStorage.getItem(outKey) || "[]"); } catch { return []; } })();
+  const entries = saved.slice(-40);
+  const saveOut = () => { try { sessionStorage.setItem(outKey, JSON.stringify(entries.slice(-40))); } catch { /* fine */ } };
+  const out = h("div", { class: "console-out", role: "log", "aria-live": "polite", "aria-label": "Console output" });
+  const inp = h("input", { type: "text", placeholder: ":h Server restart in 5 minutes", maxlength: 300, "aria-label": "In-game command", autocomplete: "off", spellcheck: "false" });
+  const runBtn = h("button", { class: "btn primary", type: "button" }, icon("chevronRight"), h("span", null, "Run"));
+  const stateLabel = { pending: ["Sending…", "info"], ok: ["Accepted by ER:LC", "ok"], refused: ["Refused by ER:LC", "bad"], network: ["ER:LC unreachable", "warn"], hive: ["Hive Dispatch error", "warn"], input: ["Not sent", "off"] };
+  const line = (e) => {
+    const [txt, kind] = stateLabel[e.state] || stateLabel.input;
+    return h("div", { class: `console-line cl-${e.state}` },
+      h("div", { class: "cl-head" }, h("span", { class: "cl-time num" }, new Date(e.at).toLocaleTimeString()), h("code", { class: "cl-cmd" }, e.command),
+        e.state === "pending" ? h("span", { class: "spinner sm", "aria-label": "Sending" }) : pill(txt, kind)),
+      e.title ? h("div", { class: "cl-body" }, h("b", null, e.title + ". "), e.detail || "", e.hint ? h("div", { class: "cl-hint" }, icon("info"), e.hint) : null,
+        e.commandId ? h("div", { class: "cl-ref small muted" }, `ER:LC reference: ${e.commandId}`) : null) : null,
+      e.state === "ok" && e.message ? h("div", { class: "cl-body muted" }, `ER:LC: ${e.message}${e.ms ? ` · ${e.ms} ms` : ""}`) : null);
+  };
+  const draw = () => { swap(out, entries.length ? entries.map(line) : h("div", { class: "console-empty muted" }, icon("terminal"), "Output appears here. Use ↑ and ↓ for command history.")); out.scrollTop = out.scrollHeight; };
+  const tick = () => {
+    const left = Math.ceil((cooldownUntil - Date.now()) / 1000);
+    const span = runBtn.querySelector("span");
+    if (left > 0) { span.textContent = `Wait ${left}s`; runBtn.disabled = true; }
+    else { span.textContent = "Run"; runBtn.disabled = false; clearInterval(timer); timer = null; }
+  };
+  const run = async () => {
+    const cmd = inp.value.trim(); if (!cmd || runBtn.disabled) return;
+    if (/^:(kick|ban|unban|kill|jail|admin|unadmin|mod|unmod)\b/i.test(cmd) && !(await confirmDialog("Run this command in-game?", `${cmd}\n\nTip: use the Moderation center so the action is recorded on the player's profile.`, "Run command"))) return;
+    history = [cmd, ...history.filter((x) => x !== cmd)].slice(0, 30); store.set(histKey, history); hi = -1;
+    const e = { at: new Date().toISOString(), command: cmd, state: "pending" };
+    entries.push(e); draw(); inp.value = "";
+    runBtn.disabled = true; runBtn.classList.add("busy");
+    try {
+      const r = await api(path, { method: "POST", body: { command: cmd } });
+      if (r.ok) Object.assign(e, { state: "ok", message: r.message, ms: r.latency_ms });
+      else Object.assign(e, { state: r.error.source === "erlc" ? "refused" : r.error.source === "network" ? "network" : "hive", title: r.error.title, detail: r.error.detail, hint: r.error.hint, commandId: r.error.command_id });
+      toast(r.ok ? "ER:LC accepted the command." : `${r.error.title}.`, !r.ok);
+    } catch (err) { Object.assign(e, { state: "input", title: "Not sent", detail: err.message }); }
+    finally { runBtn.classList.remove("busy"); cooldownUntil = Date.now() + 5000; if (!timer) timer = setInterval(tick, 250); tick(); saveOut(); draw(); }
+  };
+  runBtn.addEventListener("click", run);
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); run(); }
+    else if (e.key === "ArrowUp" && history.length) { e.preventDefault(); hi = Math.min(history.length - 1, hi + 1); inp.value = history[hi]; }
+    else if (e.key === "ArrowDown") { e.preventDefault(); hi = Math.max(-1, hi - 1); inp.value = hi < 0 ? "" : history[hi]; }
+  });
+  const preset = (label, text) => h("button", { class: "chip", type: "button", onclick: () => { inp.value = text; inp.focus(); } }, label);
+  const clearBtn = h("button", { class: "btn sm ghost", type: "button", onclick: () => { entries.length = 0; saveOut(); draw(); } }, icon("trash"), "Clear output");
+  const empty = d.connection?.status === "server_empty";
+  draw();
+  return card({ title: "Server console", icon: "terminal", sub: "Runs as Virtual Server Management", cls: "console-card", actions: [clearBtn],
+    body: h("div", null,
+      empty ? callout("Your private server is empty: ER:LC won't run commands until at least one player is in it.", "info", "server") : null,
+      out,
+      h("div", { class: "ask mono console-in" }, h("span", { class: "console-prompt", "aria-hidden": "true" }, "›"), inp, runBtn),
+      h("div", { class: "chips" }, preset("Hint", ":h "), preset("Message", ":m "), preset("PM player", ":pm "), preset("Weather", ":weather clear"), preset("Time", ":time 12")),
+      h("small", { class: "muted" }, "Every command is audited. ER:LC allows about one command every 5 seconds and decides which commands the API may run; its answer is shown above exactly as received.")) });
+}
