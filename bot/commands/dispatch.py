@@ -1,6 +1,7 @@
 """Incident, call and dispatcher commands: /911 /calls /incident /attach /detach /backup /dispatch /test."""
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Optional
 
 import discord
@@ -234,10 +235,16 @@ class DispatchCog(commands.Cog):
             return
         if await rate_limited(interaction, "ask"):
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
         from bot import text_dispatch
-        result = await text_dispatch.process(self.bot, interaction.user, clean_text(message, 1000, required=True, field="Message"),
-                                             channel_name="/dispatch ask")
+        text = clean_text(message, 1000, required=True, field="Message")
+        # Start understanding the message while Discord is told we're working on it (saves a round trip).
+        job = asyncio.create_task(text_dispatch.process(self.bot, interaction.user, text, channel_name="/dispatch ask"))
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except BaseException:
+            job.cancel()
+            raise
+        result = await job
         await interaction.followup.send(embeds=await text_dispatch.render(self.bot, interaction.guild_id, result), ephemeral=True)
 
     @dispatch.command(name="notice", description="Broadcast a routine department notification (voice + log)")

@@ -160,7 +160,7 @@ class DispatchSink(_SinkBase):  # type: ignore[misc]
 
     def _flush_loop(self) -> None:
         while self._running:
-            time.sleep(0.1)
+            time.sleep(0.05)   # check twice as often: a finished transmission is picked up sooner
             now = time.monotonic()
             with self._lock:
                 for uid, buf in list(self._buffers.items()):

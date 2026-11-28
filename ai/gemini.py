@@ -19,6 +19,16 @@ log = logging.getLogger(__name__)
 OVERLOAD_FALLBACKS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 
+# Models that rejected a thinkingLevel setting (older/odd models): sent without it from then on.
+_NO_THINKING_LEVEL: set[str] = set()
+
+
+def _thinking_level(model: str) -> str:
+    """Least thinking each Gemini 3 model allows. Dispatch needs a short answer NOW, not deep reasoning;
+    this is the single biggest Gemini speed-up (often several seconds per reply)."""
+    return "low" if "pro" in model and "flash" not in model else "minimal"
+
+
 def _text_of(cand: dict) -> str:
     parts = (cand or {}).get("content", {}).get("parts", []) or []
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -52,12 +62,29 @@ class GeminiProvider(AIProvider):
             # Disable "thinking" on 2.5 Flash: faster replies, far fewer free-tier tokens.
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         elif model.startswith("gemini-3"):
-            gen_cfg["maxOutputTokens"] = max(max_tokens, 512)  # leave room for thinking before the answer
+            if model not in _NO_THINKING_LEVEL:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": _thinking_level(model)}
+                gen_cfg["maxOutputTokens"] = max(max_tokens, 256)
+            else:
+                gen_cfg["maxOutputTokens"] = max(max_tokens, 512)  # leave room for thinking before the answer
         return {"systemInstruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": gen_cfg}
 
     async def _call(self, model: str, body: dict, api_key: Optional[str], timeout: float) -> dict:
+        try:
+            return await self._post(model, body, api_key, timeout)
+        except ProviderError as e:
+            cfg = body.get("generationConfig", {})
+            if e.status == 400 and "thinkingConfig" in cfg and "think" in e.message.lower():
+                # This model does not accept a thinking level: remember that and send the request without it.
+                _NO_THINKING_LEVEL.add(model)
+                cfg.pop("thinkingConfig", None)
+                cfg["maxOutputTokens"] = max(int(cfg.get("maxOutputTokens") or 0), 512)
+                return await self._post(model, body, api_key, timeout)
+            raise
+
+    async def _post(self, model: str, body: dict, api_key: Optional[str], timeout: float) -> dict:
         url = f"{API_BASE}/models/{model}:generateContent"
         session: aiohttp.ClientSession = self._session_factory()
         try:

@@ -99,6 +99,8 @@ class KeyModal(discord.ui.Modal):
         warning = looks_like_key(self.provider, key)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await bot.secrets.set(interaction.guild_id, f"ai_key:{self.provider}", key, interaction.user.id)
+        if getattr(bot, "ai", None) is not None:
+            bot.ai.invalidate_routes(interaction.guild_id)
         if self.account is not None:
             await bot.secrets.set(interaction.guild_id, f"ai_account:{self.provider}", self.account.value.strip(), interaction.user.id)
         await bot.ai.clear_cooldown(interaction.guild_id, self.provider)
@@ -215,6 +217,8 @@ class HiveAICog(commands.Cog):
         if not await require(interaction, "admin.ai"):
             return
         await self.bot.secrets.delete(interaction.guild_id, f"ai_key:{name}")
+        if getattr(self.bot, "ai", None) is not None:
+            self.bot.ai.invalidate_routes(interaction.guild_id)
         await self.bot.secrets.delete(interaction.guild_id, f"ai_account:{name}")
         _model_cache.pop((interaction.guild_id, name), None)
         await self.bot.audit.record(interaction.guild_id, interaction.user.id, "ai.key_removed", name)

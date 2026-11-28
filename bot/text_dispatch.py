@@ -62,7 +62,7 @@ async def process(bot: "DispatchBot", member: discord.Member, text: str, *, chan
         ctx = memory.get(guild_id, member.id)
         try:
             intent = await asyncio.wait_for(parse_with_ai(core.ai, guild_id, body, statuses, ctx,
-                                                          officer.get("current_incident_id") if officer else None), 6)
+                                                          officer.get("current_incident_id") if officer else None), 4.5)
         except asyncio.TimeoutError:
             intent = None
         if intent is not None and intent.name == "question":
@@ -134,9 +134,17 @@ async def on_message(bot: "DispatchBot", message: discord.Message) -> None:
             pass
         return
     try:
-        async with message.channel.typing():
-            result = await process(bot, message.author, text, channel_name=f"#{message.channel.name}")
-            embeds = await render(bot, message.guild.id, result)
+        async def work():
+            res = await process(bot, message.author, text, channel_name=f"#{message.channel.name}")
+            return await render(bot, message.guild.id, res)
+
+        # Start working right away; the "typing..." indicator is sent at the same time instead of first.
+        job = asyncio.create_task(work())
+        try:
+            async with message.channel.typing():
+                embeds = await job
+        except discord.HTTPException:
+            embeds = await job     # typing indicator failed (permissions/rate limit) - still answer
         await message.reply(embeds=embeds, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as e:
         log.warning("Could not reply in dispatch channel: %s", e)

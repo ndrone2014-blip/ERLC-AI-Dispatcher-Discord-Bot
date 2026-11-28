@@ -1,5 +1,36 @@
 # Changelog
 
+## ⚡ Hive Dispatch | ERLC — Speed Update · v6.1.0 (2026-11-28)
+
+The dispatcher answers much faster, by voice and in text. Nothing to configure: `git pull` and restart the bot.
+Migration `008_speed.sql` only adds database indexes. Still **100% free**.
+
+### 🧠 AI replies
+- **Hedged requests:** if the first AI provider hasn't answered after ~1 second, the next one is started in parallel and
+  whichever answers first wins. A slow or overloaded free tier no longer makes dispatch wait.
+- **One time limit per request** instead of one per provider: a request can no longer stack 4 s + 4 s + 4 s timeouts while
+  failing over. A provider that errors is skipped instantly.
+- **Gemini 3 "thinking" set to minimal** (low on Pro models) — dispatch needs a short answer now, not deep reasoning.
+  Models that reject the setting are detected and sent the old way automatically.
+- Provider order, keys and cooldowns are cached for 15 seconds (cleared instantly on any change) instead of being
+  re-read from the database on every request; usage statistics are written after the reply, not before it.
+- Shorter limits: questions 5 s (was 6 s), AI announcement wording 1.8 s (was 3 s).
+
+### 🎙️ Voice
+- Speech-to-text is the only step that runs one clip at a time: understanding and answering now run alongside it, so
+  officers no longer queue behind someone else's AI lookup. Each officer's own transmissions stay in order.
+- Voice AI understanding is capped at 4.5 s; the Discord log post no longer delays the spoken reply.
+- End of speech is detected up to 50 ms sooner; "go ahead" after a lone "Dispatch" comes after 0.9 s (was 1.2 s).
+
+### 💬 Text dispatch
+- The dispatch channel starts working on a message at the same time as it shows "typing…", and `/dispatch ask` starts
+  before Discord's "thinking" reply goes out.
+- AI fallback for text is capped at 4.5 s (was 6 s).
+
+### 🚨 New calls & database
+- New 911 calls are never held more than 2 s for AI wording (was 3.5 s); the instant template is used otherwise.
+- SQLite now runs with `synchronous = NORMAL` (crash-safe in WAL mode), so commits stop waiting on a full disk flush.
+
 ## 🐝 Hive Dispatch | ERLC — Public Release · v6.0.0 (2026-11-28)
 
 The full public release. **Everything from v5 keeps working**: settings, data and commands are preserved. New tables are

@@ -44,6 +44,11 @@ class Database:
         await self._conn.execute("PRAGMA foreign_keys = ON")
         await self._conn.execute("PRAGMA journal_mode = WAL")
         await self._conn.execute("PRAGMA busy_timeout = 5000")
+        # Speed: in WAL mode NORMAL is still crash-safe for the database file, but a commit no longer waits
+        # for a full disk flush - every dispatch action commits, so this removes a disk wait from each one.
+        await self._conn.execute("PRAGMA synchronous = NORMAL")
+        await self._conn.execute("PRAGMA temp_store = MEMORY")
+        await self._conn.execute("PRAGMA cache_size = -32000")   # ~32 MB page cache
         await self._conn.commit()
         await self.migrate()
 

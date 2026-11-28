@@ -4,6 +4,20 @@ from __future__ import annotations
 from .version import RELEASE, RELEASE_DATE, VERSION
 
 RELEASES: list[dict] = [
+    {"version": "6.1.0", "date": "2026-11-28", "title": "Speed Update",
+     "announcement": [
+         "The dispatcher answers much faster by voice and in text",
+         "AI providers now race each other, so a slow free AI no longer holds up replies",
+         "Gemini replies with minimal thinking time; new 911 calls are announced within 2 seconds",
+         "Voice: officers are no longer queued behind each other's AI lookups",
+     ],
+     "highlights": [
+         "⚡ Hedged AI requests: the next provider starts in parallel when the first is slow; fastest answer wins",
+         "⏱️ One time limit per request instead of one per provider; failed providers are skipped instantly",
+         "🧠 Gemini 3 thinking set to minimal (low on Pro) for much quicker answers",
+         "🎙️ Voice replies run alongside speech-to-text; faster end-of-speech and go-ahead",
+         "🚨 New calls never wait more than 2 s for AI wording; faster database commits",
+     ]},
     {"version": "6.0.0", "date": "2026-11-28", "title": "Public Release",
      "announcement": [
          "Dashboard permissions: custom groups, Discord role sync, co-owners and staff join codes",

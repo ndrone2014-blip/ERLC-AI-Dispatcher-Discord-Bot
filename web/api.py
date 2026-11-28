@@ -1231,6 +1231,8 @@ class Api(ReleaseApi, ModPanelApi, PlatformApi):
         if len(key) < 8 or len(key) > 400:
             raise ApiError(400, "That doesn't look like an API key.")
         await self.bot.secrets.set(ctx.guild_id, f"ai_key:{name}", key, ctx.user_id)
+        if getattr(self.bot, "ai", None) is not None:
+            self.bot.ai.invalidate_routes(ctx.guild_id)
         if sp.needs_account_id and ctx.b("account_id"):
             await self.bot.secrets.set(ctx.guild_id, f"ai_account:{name}", str(ctx.b("account_id")).strip()[:64], ctx.user_id)
         await self.bot.ai.clear_cooldown(ctx.guild_id, name)
@@ -1243,6 +1245,8 @@ class Api(ReleaseApi, ModPanelApi, PlatformApi):
     async def ai_key_delete(self, ctx: Ctx):
         name = self._provider(ctx)
         await self.bot.secrets.delete(ctx.guild_id, f"ai_key:{name}")
+        if getattr(self.bot, "ai", None) is not None:
+            self.bot.ai.invalidate_routes(ctx.guild_id)
         await self.bot.secrets.delete(ctx.guild_id, f"ai_account:{name}")
         await self.c.audit.record(ctx.guild_id, ctx.user_id, "ai.key_removed", name)
         return {"ok": True}

@@ -13,6 +13,7 @@ Rules:
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import logging
@@ -33,9 +34,15 @@ Credentials = Callable[[int, str], Awaitable[dict]]
 log = logging.getLogger(__name__)
 
 # Per-purpose time limits (seconds). Voice and dispatch must never wait long for an AI that is slow or down.
-PURPOSE_TIMEOUTS = {"intent": 4.0, "question": 6.0, "assessment": 6.0, "announcement": 3.0, "report_summary": 20.0, "test": 15.0}
+PURPOSE_TIMEOUTS = {"intent": 4.0, "question": 5.0, "assessment": 6.0, "announcement": 1.8, "report_summary": 20.0, "test": 15.0}
 
 COOLDOWNS = {"quota": 60.0, "auth": 3600.0, "unavailable": 60.0, "timeout": 20.0, "bad_response": 0.0, "error": 15.0}
+
+# Hedged requests (speed): if the first provider has not answered after this many seconds, the next
+# provider is started IN PARALLEL and whichever answers first wins. A slow free tier can no longer
+# hold dispatch hostage, and a dead one costs a fraction of a second instead of its whole time limit.
+HEDGE_AFTER = {"intent": 0.9, "question": 1.5, "assessment": 2.0, "announcement": 0.8, "assistant": 1.5}
+ROUTE_TTL = 15.0   # seconds the per-guild provider order is reused without re-reading the database
 
 # Identical requests within this time reuse the previous answer (no extra API call, instant reply).
 CACHE_TTL = {"intent": 300.0, "announcement": 600.0, "assessment": 45.0}
@@ -64,6 +71,20 @@ class AIManager:
         self._failure_notified: dict[tuple[int, str], float] = {}
         self.cache_hits = 0
         self._known_guilds: dict[int, set] = {}
+        self._routes: dict[int, tuple[float, list]] = {}       # guild -> (time, candidate list) for generate()
+        self._bg: set = set()                                    # background bookkeeping tasks (kept referenced)
+
+    def invalidate_routes(self, guild_id: Optional[int] = None) -> None:
+        """Forget the cached provider order (after any settings, key, cooldown or order change)."""
+        if guild_id is None:
+            self._routes.clear()
+        else:
+            self._routes.pop(guild_id, None)
+
+    def _background(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
 
     # ------------------------------------------------------------------ guild AI settings
     async def ai_settings(self, guild_id: int) -> dict:
@@ -74,6 +95,7 @@ class AIManager:
         s = await self.ai_settings(guild_id)
         s.update({k: v for k, v in changes.items() if k in DEFAULT_AI_SETTINGS})
         await self.db.set_config(guild_id, "ai_settings", s)
+        self.invalidate_routes(guild_id)
         await self.bus.publish(ev.AI_STATUS, guild_id)
         return s
 
@@ -164,19 +186,23 @@ class AIManager:
         for i, name in enumerate(order):
             await self.db.execute(
                 "UPDATE ai_providers SET priority_order = ? WHERE guild_id = ? AND provider = ?", ((i + 1) * 10, guild_id, name))
+        self.invalidate_routes(guild_id)
         await self.bus.publish(ev.AI_STATUS, guild_id)
 
     async def set_enabled(self, guild_id: int, provider: str, enabled: bool) -> None:
         await self.db.execute("UPDATE ai_providers SET enabled = ? WHERE guild_id = ? AND provider = ?",
                               (1 if enabled else 0, guild_id, provider))
+        self.invalidate_routes(guild_id)
         await self.bus.publish(ev.AI_STATUS, guild_id)
 
     async def set_model(self, guild_id: int, provider: str, model: Optional[str]) -> None:
         await self.db.execute("UPDATE ai_providers SET model = ? WHERE guild_id = ? AND provider = ?", (model, guild_id, provider))
+        self.invalidate_routes(guild_id)
         await self.bus.publish(ev.AI_STATUS, guild_id)
 
     async def clear_cooldown(self, guild_id: int, provider: str) -> None:
         await self.db.execute("UPDATE ai_providers SET cooldown_until = NULL WHERE guild_id = ? AND provider = ?", (guild_id, provider))
+        self.invalidate_routes(guild_id)
 
     async def primary_name(self, guild_id: int) -> Optional[str]:
         for p in await self.ordered_providers(guild_id):
@@ -228,6 +254,23 @@ class AIManager:
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._routes.clear()
+
+    async def _route(self, guild_id: int) -> tuple[bool, list]:
+        """(failover, candidates) for a guild, cached briefly so a dispatch request does not re-read
+        provider rows, usage statistics and credentials from the database every time."""
+        hit = self._routes.get(guild_id)
+        if hit and time.monotonic() - hit[0] < ROUTE_TTL:
+            return hit[1]
+        failover = bool((await self.ai_settings(guild_id)).get("failover", True))
+        rows = []
+        for row in await self.ordered_providers(guild_id):
+            if not row["enabled"] or not row["configured"] or row["provider"] not in self.providers:
+                continue
+            rows.append((row, await self._creds(guild_id, row["provider"])))
+        value = (failover, rows)
+        self._routes[guild_id] = (time.monotonic(), value)
+        return value
 
     async def generate(self, guild_id: Optional[int], *, purpose: str, system: str, prompt: str, json_mode: bool = False,
                        max_tokens: int = 600, temperature: float = 0.3, only: Optional[str] = None,
@@ -244,80 +287,128 @@ class AIManager:
         candidates: list[tuple[AIProvider, Optional[str], dict, dict]] = []
         failover = True
         if guild_id is not None:
-            failover = bool((await self.ai_settings(guild_id)).get("failover", True)) or bool(only)
-            for row in await self.ordered_providers(guild_id):
+            route_failover, rows = await self._route(guild_id)
+            failover = route_failover or bool(only)
+            for row, creds in rows:
                 if only and row["provider"] != only:
                     continue
-                if not row["enabled"] or not row["configured"]:
-                    continue
-                creds = await self._creds(guild_id, row["provider"])
                 candidates.append((self.providers[row["provider"]], row["model"], row, creds))
         else:
             candidates = [(p, None, {"cooldown_until": None}, {}) for p in self.providers.values() if p.configured]
+
         errors: list[str] = []
-        tried = 0
-        for provider, model, row, creds in candidates:
-            if tried and not failover:
-                errors.append(f"{provider.name}: skipped (automatic failover is off)")
-                break
-            if row.get("cooldown_until") and row["cooldown_until"] > time.time() and not only:
-                errors.append(f"{provider.name}: cooling down")
-                continue
-            limit = self.daily_limits.get(provider.name)
-            if limit and await self.requests_today(provider.name) >= limit and not only:
-                errors.append(f"{provider.name}: local daily limit reached")
-                continue
-            # A server using its own key gets its own per-minute budget (keys are rate limited separately).
-            bucket = f"{provider.name}:{guild_id}" if creds else provider.name
-            if not self._rpm_ok(provider.name, bucket) and not only:
-                errors.append(f"{provider.name}: per-minute limit reached")
-                continue
-            tried += 1
-            self._recent[bucket].append(time.monotonic())
-            self._count_request(provider.name)
-            kwargs = dict(system=system, prompt=prompt, model=model, json_mode=json_mode, max_tokens=max_tokens,
-                          temperature=temperature, timeout=timeout)
-            if creds:
-                kwargs.update(creds)
-            try:
-                try:
-                    resp = await provider.generate(**kwargs)
-                except ProviderError as e:
-                    if e.kind != "model":
-                        raise
-                    # The configured model was retired or renamed: switch to an available one and retry once.
-                    replacement = await self._replacement_model(provider, model or provider.default_model, creds)
-                    if not replacement:
-                        raise
-                    log.warning("AI model %s on %s unavailable (%s); switching to %s", model or provider.default_model,
-                                provider.name, e.message[:120], replacement)
-                    if guild_id is not None:
-                        await self.set_model(guild_id, provider.name, replacement)
-                    if not creds:
-                        provider.default_model = replacement
-                    model = replacement
-                    kwargs["model"] = model
-                    resp = await provider.generate(**kwargs)
-            except ProviderError as e:
-                await self._record_failure(guild_id, provider.name, model or provider.default_model, purpose, e)
-                errors.append(f"{provider.name}: {e}")
-                continue
-            except Exception as e:  # e.g. an HTML error page that is not JSON: never let one provider break dispatch
-                log.exception("Unexpected error from AI provider %s", provider.name)
-                err = ProviderError(f"Unexpected {e.__class__.__name__}", kind="error")
-                await self._record_failure(guild_id, provider.name, model or provider.default_model, purpose, err)
-                errors.append(f"{provider.name}: {err}")
-                continue
-            await self._record_success(guild_id, resp, purpose)
-            if guild_id is not None:
-                self._active[guild_id] = {"provider": resp.provider, "label": provider.label, "model": resp.model,
-                                          "latency_ms": resp.latency_ms, "at": time.time(), "purpose": purpose}
-            if ckey:
-                self._cache[ckey] = (time.monotonic(), resp)
-                while len(self._cache) > 500:
-                    self._cache.popitem(last=False)
-            return resp
+        state = {"tried": 0}
+        queue = iter(candidates)
+        started = time.monotonic()
+        deadline = started + timeout       # ONE time limit for the whole request, not one per provider
+        running: dict[asyncio.Future, tuple[AIProvider, Optional[str]]] = {}
+
+        async def launch_next() -> bool:
+            for provider, model, row, creds in queue:
+                if state["tried"] and not failover:
+                    errors.append(f"{provider.name}: skipped (automatic failover is off)")
+                    return False
+                if row.get("cooldown_until") and row["cooldown_until"] > time.time() and not only:
+                    errors.append(f"{provider.name}: cooling down")
+                    continue
+                limit = self.daily_limits.get(provider.name)
+                if limit and await self.requests_today(provider.name) >= limit and not only:
+                    errors.append(f"{provider.name}: local daily limit reached")
+                    continue
+                # A server using its own key gets its own per-minute budget (keys are rate limited separately).
+                bucket = f"{provider.name}:{guild_id}" if creds else provider.name
+                if not self._rpm_ok(provider.name, bucket) and not only:
+                    errors.append(f"{provider.name}: per-minute limit reached")
+                    continue
+                state["tried"] += 1
+                self._recent[bucket].append(time.monotonic())
+                self._count_request(provider.name)
+                left = timeout if state["tried"] == 1 else max(1.0, deadline - time.monotonic())
+                task = asyncio.ensure_future(self._attempt(guild_id, provider, model, creds, purpose, left, dict(
+                    system=system, prompt=prompt, json_mode=json_mode, max_tokens=max_tokens, temperature=temperature)))
+                running[task] = (provider, model)
+                return True
+            return False
+
+        hedge = HEDGE_AFTER.get(purpose) if failover and not only else None
+        more = await launch_next()
+        try:
+            while running:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait = min(remaining, hedge) if (hedge and more) else remaining
+                done, _ = await asyncio.wait(list(running), timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    if hedge and more and time.monotonic() < deadline:
+                        more = await launch_next()     # first provider is slow: race the next one
+                    continue
+                for task in done:
+                    provider, _model = running.pop(task)
+                    exc = task.exception()
+                    if exc is None:
+                        resp = task.result()
+                        if guild_id is not None:
+                            self._active[guild_id] = {"provider": resp.provider, "label": provider.label, "model": resp.model,
+                                                      "latency_ms": resp.latency_ms, "at": time.time(), "purpose": purpose}
+                        if ckey:
+                            self._cache[ckey] = (time.monotonic(), resp)
+                            while len(self._cache) > 500:
+                                self._cache.popitem(last=False)
+                        return resp      # slower racers finish in the background (their usage is still recorded)
+                    errors.append(f"{provider.name}: {exc}")
+                if not running:
+                    more = await launch_next()         # that one failed: fail over immediately
+            for task, (provider, model) in list(running.items()):
+                task.cancel()
+                errors.append(f"{provider.name}: no answer within {timeout:g}s")
+                err = ProviderError(f"No answer within {timeout:g}s", kind="timeout")
+                self._background(self._record_failure(guild_id, provider.name, model or provider.default_model, purpose, err))
+            running.clear()
+        except asyncio.CancelledError:
+            for task in running:
+                task.cancel()
+            raise
         raise AIUnavailable("; ".join(errors) or "No AI provider is configured")
+
+    async def _attempt(self, guild_id: Optional[int], provider: AIProvider, model: Optional[str], creds: dict,
+                       purpose: str, timeout: float, base: dict) -> AIResponse:
+        """One provider call. Raises ProviderError (already recorded) on failure."""
+        kwargs = dict(base, model=model, timeout=timeout)
+        if creds:
+            kwargs.update(creds)
+        try:
+            try:
+                resp = await provider.generate(**kwargs)
+            except ProviderError as e:
+                if e.kind != "model":
+                    raise
+                # The configured model was retired or renamed: switch to an available one and retry once.
+                replacement = await self._replacement_model(provider, model or provider.default_model, creds)
+                if not replacement:
+                    raise
+                log.warning("AI model %s on %s unavailable (%s); switching to %s", model or provider.default_model,
+                            provider.name, e.message[:120], replacement)
+                if guild_id is not None:
+                    await self.set_model(guild_id, provider.name, replacement)
+                if not creds:
+                    provider.default_model = replacement
+                model = replacement
+                kwargs["model"] = model
+                resp = await provider.generate(**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except ProviderError as e:
+            await self._record_failure(guild_id, provider.name, model or provider.default_model, purpose, e)
+            raise
+        except Exception as e:  # e.g. an HTML error page that is not JSON: never let one provider break dispatch
+            log.exception("Unexpected error from AI provider %s", provider.name)
+            err = ProviderError(f"Unexpected {e.__class__.__name__}", kind="error")
+            await self._record_failure(guild_id, provider.name, model or provider.default_model, purpose, err)
+            raise err from e
+        # Usage bookkeeping happens after the answer is handed back - it never delays dispatch.
+        self._background(self._record_success(guild_id, resp, purpose))
+        return resp
 
     @staticmethod
     async def _replacement_model(provider: AIProvider, current: str, creds: Optional[dict] = None) -> Optional[str]:
@@ -361,6 +452,14 @@ class AIManager:
     async def _record_failure(self, guild_id: Optional[int], provider: str, model: str, purpose: str, err: ProviderError) -> None:
         from core.logging_setup import redact
         log.warning("AI provider %s failed (%s): %s", provider, purpose, err)
+        cooldown = err.retry_after if err.retry_after is not None else COOLDOWNS.get(err.kind, 15.0)
+        if guild_id is not None and cooldown > 0:
+            # Mark the cached route as cooling down right away so the very next request skips this provider.
+            hit = self._routes.get(guild_id)
+            if hit:
+                for row, _creds in hit[1][1]:
+                    if row["provider"] == provider:
+                        row["cooldown_until"] = time.time() + cooldown
         if guild_id is not None:
             # At most one failure notice per provider per guild every 10 minutes (no log spam during an outage).
             key = (guild_id, provider)
@@ -372,7 +471,6 @@ class AIManager:
             "INSERT INTO ai_usage(guild_id, provider, model, purpose, ok, error) VALUES (?, ?, ?, ?, 0, ?)",
             (guild_id, provider, model, purpose, redact(str(err))[:300]),
         )
-        cooldown = err.retry_after if err.retry_after is not None else COOLDOWNS.get(err.kind, 15.0)
         until = time.time() + cooldown if cooldown > 0 else None
         if guild_id is not None:
             await self.db.execute(

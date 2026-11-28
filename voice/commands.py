@@ -247,7 +247,8 @@ class VoiceCommandProcessor:
     ECHO_WINDOW_S = 1.5     # clips ending this soon after the dispatcher stopped talking are checked for echo
     OFFICER_CACHE_S = 30.0
     AWAKE_S = 6.0           # after "Dispatch" alone, the speaker's next transmission needs no wake word
-    GO_AHEAD_DELAY_S = 1.2  # ... and if they don't continue, dispatch answers "go ahead"
+    GO_AHEAD_DELAY_S = 0.9  # ... and if they don't continue, dispatch answers "go ahead"
+    AI_PARSE_LIMIT_S = 4.5  # voice never waits longer than this for AI to understand a transmission
 
     def __init__(self, core: "DispatchCore", voice: "VoiceManager", stt: "STTEngine", permissions: "PermissionManager",
                  log_callback: Callable[[int, str, str, str], Awaitable[None]], member_lookup):
@@ -267,6 +268,8 @@ class VoiceCommandProcessor:
         self._recent: dict[tuple, float] = {}
         self._awake: dict[tuple, float] = {}
         self._go_ahead: dict[tuple, object] = {}
+        self._speaker_locks: dict[tuple, asyncio.Lock] = {}
+        self._responders: set = set()
         self.dropped = {"queue_full": 0, "per_user": 0, "stale": 0, "echo": 0}
         self.stats = {"transcribed": 0, "no_wake_word": 0, "answered": 0}
         self.last_heard: Optional[str] = None      # last transcript, so you can see what Whisper thought you said
@@ -418,6 +421,27 @@ class VoiceCommandProcessor:
             self._go_ahead[akey] = token
             asyncio.create_task(self._maybe_go_ahead(guild_id, user_id, speaker, text, token))
             return
+        # Speed: speech-to-text is the only step that must run one clip at a time. Understanding and answering
+        # run as their own task, so the next officer's transmission is transcribed while this one is answered
+        # (one lock per speaker keeps each officer's own transmissions in order).
+        lock = self._speaker_locks.setdefault(akey, asyncio.Lock())
+
+        async def respond() -> None:
+            async with lock:
+                try:
+                    await self._respond(guild_id, user_id, officer, speaker, text, rest, rule_intent, statuses,
+                                        started, stt_seconds)
+                except Exception:
+                    log.exception("Voice command failed")
+
+        task = asyncio.create_task(respond(), name=f"voice-reply-{user_id}")
+        self._responders.add(task)
+        task.add_done_callback(self._responders.discard)
+
+    async def _respond(self, guild_id: int, user_id: int, officer: Optional[dict], speaker: str, text: str, rest: str,
+                       rule_intent: Optional[Intent], statuses: list[dict], started: float, stt_seconds: float) -> None:
+        if officer is not None:   # an earlier transmission from this officer may have just changed their unit
+            officer = await self.core.units.officer_by_discord(guild_id, user_id) or officer
         intent = rule_intent
         pending = self.memory.pop_pending(guild_id, user_id)
         if pending is not None and (intent is None or intent.name in {"unclear", "report_incident"}):
@@ -430,9 +454,13 @@ class VoiceCommandProcessor:
                 rest, await self.core.db.get_config(guild_id, "custom_categories", []) or [])
         if intent is None and self.core.ai is not None:
             ctx = self.memory.get(guild_id, user_id)
-            intent = await parse_with_ai(self.core.ai, guild_id, rest, statuses, ctx,
-                                         officer.get("current_incident_id") if officer else None)
-            if intent.name == "question":
+            try:
+                intent = await asyncio.wait_for(parse_with_ai(self.core.ai, guild_id, rest, statuses, ctx,
+                                                              officer.get("current_incident_id") if officer else None),
+                                                self.AI_PARSE_LIMIT_S)
+            except asyncio.TimeoutError:
+                intent = None
+            if intent is not None and intent.name == "question":
                 intent.args.setdefault("text", rest)
         if intent is None:
             intent = Intent("unclear", clarification="Dispatch, say again?")
@@ -463,4 +491,13 @@ class VoiceCommandProcessor:
     async def _reply(self, guild_id: int, speaker: str, transcript: str, reply: str) -> None:
         await self.core.announcements.enqueue(guild_id, "voice_reply", reply,
                                               dedupe_key=f"reply:{time.time():.3f}", priority=75)
-        await self.log_callback(guild_id, speaker, transcript, reply)
+        # The Discord log post is a slow web request: do it alongside the spoken reply, never before it.
+        task = asyncio.create_task(self._log_safely(guild_id, speaker, transcript, reply))
+        self._responders.add(task)
+        task.add_done_callback(self._responders.discard)
+
+    async def _log_safely(self, guild_id: int, speaker: str, transcript: str, reply: str) -> None:
+        try:
+            await self.log_callback(guild_id, speaker, transcript, reply)
+        except Exception:
+            log.warning("Could not log a voice exchange to Discord", exc_info=True)

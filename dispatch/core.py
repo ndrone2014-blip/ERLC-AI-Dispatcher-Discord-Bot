@@ -113,7 +113,7 @@ class DispatchCore:
             try:
                 text, wording_source = await asyncio.wait_for(
                     announcement_for_new_call(self.ai, inc["guild_id"], inc, use_ai=use_ai, style=style, agency=agency),
-                    timeout=3.5)
+                    timeout=2.0)   # a new 911 call is never held back more than 2 s for nicer AI wording
             except asyncio.TimeoutError:
                 from ai.assessment import template_new_call
                 text, wording_source = template_new_call(inc, style, agency), "template"
